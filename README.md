@@ -26,6 +26,10 @@ Android-приложение для семейных напоминаний и �
 
 Файл `google-services.json` не хранится в GitHub: он должен быть создан для твоего Firebase-проекта.
 
+## Проверка сборки
+
+GitHub Actions запускает сборку и для pull request в `main`.
+
 ## Сборка
 
 GitHub Actions собирает debug APK после push в `main`. Скачай artifact `family-debug-apk` из последнего запуска Actions.
