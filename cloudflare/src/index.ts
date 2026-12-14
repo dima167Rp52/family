@@ -1,5 +1,6 @@
 interface Env {
   DB: D1Database;
+  PASSWORD_PEPPER: string;
 }
 
 type UserRow = {
@@ -69,16 +70,16 @@ async function sha256(value: string): Promise<string> {
   return hex(await crypto.subtle.digest("SHA-256", encoder.encode(value)));
 }
 
-async function hashPassword(password: string, salt: Uint8Array): Promise<string> {
+async function hashPassword(password: string, salt: Uint8Array, pepper: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     "raw",
-    encoder.encode(password),
+    encoder.encode(password + ":" + pepper),
     "PBKDF2",
     false,
     ["deriveBits"]
   );
   const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
+    { name: "PBKDF2", salt, iterations: 20000, hash: "SHA-256" },
     key,
     256
   );
@@ -247,9 +248,12 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     if (password.length < 8 || password.length > 128) return fail(422, "Пароль должен содержать от 8 до 128 символов.");
     if (role !== "PARENT" && role !== "CHILD") return fail(422, "Неизвестная роль.");
 
+    const pepper = text(env.PASSWORD_PEPPER);
+    if (pepper.length < 32) return fail(503, "Сервер ещё не настроен: отсутствует PASSWORD_PEPPER.");
+
     const salt = randomBytes(16);
     const saltString = base64Url(salt);
-    const passwordHash = await hashPassword(password, salt);
+    const passwordHash = await hashPassword(password, salt, pepper);
     const userId = newId();
     const now = Math.floor(Date.now() / 1000);
     try {
@@ -288,6 +292,9 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     const password = typeof body.password === "string" ? body.password : "";
     if (!username || !password) return fail(422, "Укажи логин и пароль.");
 
+    const pepper = text(env.PASSWORD_PEPPER);
+    if (pepper.length < 32) return fail(503, "Сервер ещё не настроен: отсутствует PASSWORD_PEPPER.");
+
     const user = await first<UserRow>(
       DB,
       "SELECT id, username, display_name, role, family_id, password_salt, password_hash FROM users WHERE username = ? LIMIT 1",
@@ -301,7 +308,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     const paddedSalt = normalizedSalt + "=".repeat((4 - normalizedSalt.length % 4) % 4);
     const saltBinary = atob(paddedSalt);
     const salt = Uint8Array.from(saltBinary, c => c.charCodeAt(0));
-    const candidate = await hashPassword(password, salt);
+    const candidate = await hashPassword(password, salt, pepper);
     if (!constantTimeEqual(candidate, user.password_hash)) {
       return fail(401, "Неверный логин или пароль.");
     }
