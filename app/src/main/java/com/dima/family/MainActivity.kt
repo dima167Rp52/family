@@ -160,7 +160,7 @@ private fun FamilyApp() {
                         if (displayName.isBlank()) displayName = signedIn.displayName.orEmpty()
                     }
                 )
-                loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                loading && family == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
                 displayName.isBlank() -> NameScreen(role ?: "CHILD") { name ->

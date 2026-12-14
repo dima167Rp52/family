@@ -10,6 +10,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 
     <application
+        android:usesCleartextTraffic="true"
         android:allowBackup="false"
         android:label="Family"
         android:supportsRtl="true"

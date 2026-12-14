@@ -1,0 +1,308 @@
+package com.dima.family
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Date
+
+data class FamilyAccount(
+    val uid: String,
+    val username: String,
+    val displayName: String,
+    val role: String,
+    val familyId: String?
+)
+
+data class FamilyAuthResult(
+    val token: String,
+    val account: FamilyAccount
+)
+
+data class FamilySession(
+    val familyId: String,
+    val familyName: String,
+    val role: String,
+    val displayName: String,
+    val inviteCode: String = ""
+)
+
+data class FamilyMember(
+    val uid: String,
+    val displayName: String,
+    val role: String
+)
+
+data class FamilyInfo(
+    val session: FamilySession,
+    val members: List<FamilyMember>
+)
+
+data class FamilyMessage(
+    val id: String,
+    val senderUid: String,
+    val senderName: String,
+    val text: String,
+    val createdAt: Date
+)
+
+object FamilyServerApi {
+    private fun baseUrl(value: String): String {
+        val clean = value.trim().removeSuffix("/")
+        require(clean.startsWith("https://") || clean.startsWith("http://")) {
+            "Адрес сервера должен начинаться с http:// или https://."
+        }
+        return clean
+    }
+
+    private suspend fun request(
+        serverUrl: String,
+        path: String,
+        method: String = "GET",
+        token: String? = null,
+        body: JSONObject? = null
+    ): String = withContext(Dispatchers.IO) {
+        val connection = (URL(baseUrl(serverUrl) + path).openConnection() as HttpURLConnection)
+        try {
+            connection.requestMethod = method
+            connection.connectTimeout = 12000
+            connection.readTimeout = 15000
+            connection.setRequestProperty("Accept", "application/json")
+            if (!token.isNullOrBlank()) {
+                connection.setRequestProperty("Authorization", "Bearer $token")
+            }
+            if (body != null) {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.outputStream.use { output ->
+                    output.write(body.toString().toByteArray(Charsets.UTF_8))
+                }
+            }
+
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val text = stream?.use { input ->
+                BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText()
+            }.orEmpty()
+
+            if (code !in 200..299) {
+                val message = runCatching {
+                    JSONObject(text).optString("detail").ifBlank { "Ошибка сервера ($code)." }
+                }.getOrDefault("Ошибка сервера ($code).")
+                throw IllegalStateException(message)
+            }
+            text
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun json(
+        username: String,
+        password: String,
+        displayName: String? = null,
+        role: String? = null
+    ) = JSONObject().apply {
+        put("username", username)
+        put("password", password)
+        if (displayName != null) put("display_name", displayName)
+        if (role != null) put("role", role)
+    }
+
+    private fun parseAccount(value: JSONObject): FamilyAccount = FamilyAccount(
+        uid = value.optString("uid"),
+        username = value.optString("username"),
+        displayName = value.optString("display_name"),
+        role = value.optString("role", "CHILD"),
+        familyId = value.optString("family_id").takeIf { it.isNotBlank() && it != "null" }
+    )
+
+    private fun parseAuth(value: JSONObject) = FamilyAuthResult(
+        token = value.getString("access_token"),
+        account = parseAccount(value.getJSONObject("user"))
+    )
+
+    suspend fun register(
+        serverUrl: String,
+        role: String,
+        displayName: String,
+        username: String,
+        password: String
+    ): FamilyAuthResult {
+        val body = json(username, password, displayName, role)
+        return parseAuth(JSONObject(request(serverUrl, "/api/auth/register", "POST", body = body)))
+    }
+
+    suspend fun login(
+        serverUrl: String,
+        username: String,
+        password: String
+    ): FamilyAuthResult {
+        return parseAuth(
+            JSONObject(request(serverUrl, "/api/auth/login", "POST", body = json(username, password)))
+        )
+    }
+
+    suspend fun me(serverUrl: String, token: String): FamilyAccount {
+        return parseAccount(JSONObject(request(serverUrl, "/api/me", token = token)))
+    }
+
+    suspend fun logout(serverUrl: String, token: String) {
+        request(serverUrl, "/api/auth/logout", "POST", token)
+    }
+
+    suspend fun createFamily(
+        serverUrl: String,
+        token: String,
+        familyName: String
+    ): FamilySession {
+        val value = JSONObject(
+            request(
+                serverUrl,
+                "/api/families",
+                "POST",
+                token,
+                JSONObject().put("family_name", familyName)
+            )
+        )
+        return FamilySession(
+            value.getString("family_id"),
+            value.getString("family_name"),
+            value.getString("role"),
+            value.getString("display_name"),
+            value.optString("invite_code")
+        )
+    }
+
+    suspend fun joinFamily(
+        serverUrl: String,
+        token: String,
+        inviteCode: String
+    ): FamilySession {
+        val value = JSONObject(
+            request(
+                serverUrl,
+                "/api/families/join",
+                "POST",
+                token,
+                JSONObject().put("invite_code", inviteCode)
+            )
+        )
+        return FamilySession(
+            value.getString("family_id"),
+            value.getString("family_name"),
+            value.getString("role"),
+            value.getString("display_name"),
+            value.optString("invite_code")
+        )
+    }
+
+    suspend fun familyInfo(serverUrl: String, token: String): FamilyInfo {
+        val value = JSONObject(request(serverUrl, "/api/families/me", token = token))
+        val session = FamilySession(
+            value.getString("family_id"),
+            value.getString("family_name"),
+            value.getString("role"),
+            value.getString("display_name")
+        )
+        val array = value.optJSONArray("members") ?: JSONArray()
+        val members = (0 until array.length()).mapNotNull { index ->
+            val member = array.optJSONObject(index) ?: return@mapNotNull null
+            FamilyMember(
+                member.optString("uid"),
+                member.optString("display_name", "Участник"),
+                member.optString("role", "CHILD")
+            )
+        }
+        return FamilyInfo(session, members)
+    }
+
+    suspend fun createInvite(
+        serverUrl: String,
+        token: String,
+        role: String
+    ): String {
+        val value = JSONObject(
+            request(
+                serverUrl,
+                "/api/families/invites",
+                "POST",
+                token,
+                JSONObject().put("role", role)
+            )
+        )
+        return value.getString("invite_code")
+    }
+
+    private fun parseReminder(value: JSONObject): FamilyReminder {
+        return FamilyReminder(
+            id = value.getLong("id"),
+            title = value.getString("title"),
+            dueAt = value.getLong("due_at"),
+            assignedTo = value.optString("assigned_to_name"),
+            status = value.optString("status", "Ожидает"),
+            assignedToUid = value.optString("assigned_to_uid")
+        )
+    }
+
+    suspend fun reminders(serverUrl: String, token: String): List<FamilyReminder> {
+        val array = JSONArray(request(serverUrl, "/api/reminders", token = token))
+        return (0 until array.length()).mapNotNull { index ->
+            runCatching { parseReminder(array.getJSONObject(index)) }.getOrNull()
+        }
+    }
+
+    suspend fun addReminder(
+        serverUrl: String,
+        token: String,
+        title: String,
+        dueAt: Long,
+        assignedToUid: String
+    ): FamilyReminder {
+        val body = JSONObject()
+            .put("title", title)
+            .put("due_at", dueAt)
+            .put("assigned_to_uid", assignedToUid)
+        return parseReminder(
+            JSONObject(request(serverUrl, "/api/reminders", "POST", token, body))
+        )
+    }
+
+    suspend fun updateReminderStatus(
+        serverUrl: String,
+        token: String,
+        reminderId: Long,
+        status: String
+    ) {
+        val body = JSONObject().put("status", status)
+        request(serverUrl, "/api/reminders/$reminderId", "PATCH", token, body)
+    }
+
+    suspend fun messages(serverUrl: String, token: String): List<FamilyMessage> {
+        val array = JSONArray(request(serverUrl, "/api/messages", token = token))
+        return (0 until array.length()).mapNotNull { index ->
+            val value = array.optJSONObject(index) ?: return@mapNotNull null
+            FamilyMessage(
+                id = value.optLong("id").toString(),
+                senderUid = value.optString("sender_uid"),
+                senderName = value.optString("sender_name"),
+                text = value.optString("text"),
+                createdAt = Date(value.optLong("created_at"))
+            )
+        }
+    }
+
+    suspend fun sendMessage(serverUrl: String, token: String, text: String) {
+        request(
+            serverUrl,
+            "/api/messages",
+            "POST",
+            token,
+            JSONObject().put("text", text)
+        )
+    }
+}
