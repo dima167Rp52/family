@@ -525,7 +525,7 @@ private fun HomeScreen(
                         }
                     }
                 }
-                else -> FamilyMembersScreen(session, members, { inviteRole ->
+                else -> FamilyMembersScreen(session, members, inviteCode, { inviteRole ->
                     scope.launch {
                         runCatching {
                             inviteCode = FirebaseFamilyRepository.createInvite(
@@ -648,6 +648,7 @@ private fun FamilyChatScreen(
 private fun FamilyMembersScreen(
     session: FamilySession,
     members: List<FamilyMember>,
+    inviteCode: String,
     onInvite: (String) -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -677,7 +678,24 @@ private fun FamilyMembersScreen(
             OutlinedButton(onClick = { onInvite("PARENT") }, modifier = Modifier.fillMaxWidth()) {
                 Text("Код для родителя")
             }
-            Text("Последний код: ${session.inviteCode.ifBlank { "создай новый выше" }}")
+            if (inviteCode.isNotBlank()) {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text("Код приглашения", fontWeight = FontWeight.Bold)
+                        Text(inviteCode, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                        OutlinedButton(
+                            onClick = {
+                                val clipboard = android.content.ClipData.newPlainText("Family invite code", inviteCode)
+                                val manager = LocalContext.current.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                manager.setPrimaryClip(clipboard)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Скопировать код") }
+                    }
+                }
+            } else {
+                Text("Создай код для ребёнка или родителя.")
+            }
         }
         OutlinedButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) {
             Text("Выйти из аккаунта")

@@ -10,6 +10,7 @@ if (file("google-services.json").exists()) {
 android {
     namespace = "com.dima.family"
     compileSdk = 37
+    compileSdkMinor = 1
 
     defaultConfig {
         applicationId = "com.dima.family"
