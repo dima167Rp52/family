@@ -1,0 +1,10 @@
+name = "family-api"
+main = "src/index.ts"
+compatibility_date = "2026-12-14"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "family-db"
+database_id = "PASTE_DATABASE_ID_HERE"
+migrations_dir = "migrations"

@@ -64,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
@@ -77,8 +78,6 @@ import android.os.IBinder
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material3.CircularProgressIndicator
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -111,35 +110,44 @@ private val familyColors = lightColorScheme(
 private fun FamilyApp() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("family_profile", Context.MODE_PRIVATE) }
-    val configured = remember { FirebaseFamilyRepository.isConfigured(context) }
 
     var role by remember { mutableStateOf(prefs.getString("role", null)) }
-    var displayName by remember { mutableStateOf(prefs.getString("display_name", "") ?: "") }
-    var user by remember {
-        mutableStateOf(if (configured) runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull() else null)
-    }
+    var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "") ?: "") }
+    var token by remember { mutableStateOf(prefs.getString("session_token", "") ?: "") }
+    var account by remember { mutableStateOf<FamilyAccount?>(null) }
     var family by remember { mutableStateOf<FamilySession?>(null) }
-    var loading by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(token.isNotBlank()) }
+    var restoreError by remember { mutableStateOf("") }
 
-    LaunchedEffect(user?.uid) {
-        val signedIn = user ?: return@LaunchedEffect
+    LaunchedEffect(serverUrl, token) {
+        if (serverUrl.isBlank() || token.isBlank()) {
+            account = null
+            family = null
+            loading = false
+            return@LaunchedEffect
+        }
+
         loading = true
+        restoreError = ""
         try {
-            val restored = FirebaseFamilyRepository.restoreSession(signedIn.uid)
-            if (restored != null) {
-                family = restored
-                role = restored.role
-                displayName = restored.displayName
-                prefs.edit()
-                    .putString("role", restored.role)
-                    .putString("display_name", restored.displayName)
-                    .putString("family_id", restored.familyId)
-                    .apply()
-            } else if (displayName.isBlank()) {
-                displayName = signedIn.displayName.orEmpty()
+            val restoredAccount = FamilyServerApi.me(serverUrl, token)
+            account = restoredAccount
+            role = restoredAccount.role
+            prefs.edit().putString("role", restoredAccount.role).apply()
+            family = if (!restoredAccount.familyId.isNullOrBlank()) {
+                FamilyServerApi.familyInfo(serverUrl, token).session
+            } else {
+                null
             }
-        } catch (_: Exception) {
-            // The user can retry joining or creating a family.
+            family?.let { session ->
+                prefs.edit().putString("family_id", session.familyId).apply()
+            }
+        } catch (e: Exception) {
+            restoreError = e.localizedMessage ?: "Не удалось восстановить вход. Проверь адрес сервера и подключение."
+            prefs.edit().remove("session_token").remove("family_id").apply()
+            token = ""
+            account = null
+            family = null
         } finally {
             loading = false
         }
@@ -152,46 +160,51 @@ private fun FamilyApp() {
                     prefs.edit().putString("role", selected).apply()
                     role = selected
                 }
-                !configured -> FirebaseSetupScreen()
-                user == null -> GoogleSignInScreen(
-                    role = role ?: "CHILD",
-                    onSignedIn = { signedIn ->
-                        user = signedIn
-                        if (displayName.isBlank()) displayName = signedIn.displayName.orEmpty()
-                    }
-                )
-                loading && family == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
-                displayName.isBlank() -> NameScreen(role ?: "CHILD") { name ->
-                    prefs.edit().putString("display_name", name).apply()
-                    displayName = name
-                }
-                family == null -> FamilySetupScreen(
+                account == null -> AccountScreen(
                     role = role ?: "CHILD",
-                    uid = user!!.uid,
-                    displayName = displayName,
+                    initialServerUrl = serverUrl,
+                    initialError = restoreError,
+                    onAuthenticated = { address, result ->
+                        val cleanAddress = address.trim().removeSuffix("/")
+                        serverUrl = cleanAddress
+                        token = result.token
+                        account = result.account
+                        restoreError = ""
+                        prefs.edit()
+                            .putString("server_url", cleanAddress)
+                            .putString("session_token", result.token)
+                            .putString("role", result.account.role)
+                            .putString("display_name", result.account.displayName)
+                            .apply()
+                    }
+                )
+                family == null -> FamilySetupScreen(
+                    serverUrl = serverUrl,
+                    token = token,
+                    account = account!!,
                     onReady = { session ->
                         family = session
-                        role = session.role
-                        displayName = session.displayName
-                        prefs.edit()
-                            .putString("role", session.role)
-                            .putString("display_name", session.displayName)
-                            .putString("family_id", session.familyId)
-                            .apply()
+                        account = account!!.copy(familyId = session.familyId)
+                        prefs.edit().putString("family_id", session.familyId).apply()
                     }
                 )
                 else -> HomeScreen(
                     session = family!!,
-                    currentUid = user!!.uid,
+                    currentUid = account!!.uid,
+                    serverUrl = serverUrl,
+                    token = token,
                     onSignOut = {
-                        FirebaseAuth.getInstance().signOut()
-                        prefs.edit().remove("role").remove("display_name").remove("family_id").apply()
+                        prefs.edit()
+                            .remove("session_token")
+                            .remove("family_id")
+                            .apply()
+                        token = ""
+                        account = null
                         family = null
-                        user = null
-                        role = null
-                        displayName = ""
+                        restoreError = ""
                     }
                 )
             }
@@ -200,33 +213,20 @@ private fun FamilyApp() {
 }
 
 @Composable
-private fun FirebaseSetupScreen() {
-    Column(
-        Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text("Подключение Family", fontSize = 27.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(12.dp))
-        Text("Для Google-входа и обмена данными создай Firebase-проект и зарегистрируй Android-приложение.")
-        Spacer(Modifier.height(10.dp))
-        Text("Package name: com.dima.family", fontWeight = FontWeight.Bold)
-        Text("Включи Google в Authentication, создай базу Cloud Firestore, скачай google-services.json и положи его в папку app проекта.")
-        Text("Затем опубликуй правила безопасности из файла firestore.rules.")
-        Spacer(Modifier.height(10.dp))
-        Text("Файл конфигурации не включён в GitHub: он должен относиться к твоему Firebase-проекту.")
-    }
-}
-
-@Composable
-private fun GoogleSignInScreen(
+private fun AccountScreen(
     role: String,
-    onSignedIn: (FirebaseUser) -> Unit
+    initialServerUrl: String,
+    initialError: String,
+    onAuthenticated: (String, FamilyAuthResult) -> Unit
 ) {
-    val context = LocalContext.current
-    val activity = remember(context) { context.findActivity() }
     val scope = rememberCoroutineScope()
+    var serverUrl by remember { mutableStateOf(initialServerUrl) }
+    var username by remember { mutableStateOf("") }
+    var displayName by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var isRegister by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf(initialError) }
 
     Column(
         Modifier.fillMaxSize().padding(24.dp),
@@ -234,30 +234,88 @@ private fun GoogleSignInScreen(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text("Family", fontSize = 38.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(12.dp))
-        Text("Режим: ${if (role == "PARENT") "Родитель" else "Ребёнок"}")
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(8.dp))
+        Text(if (role == "PARENT") "Режим: родитель" else "Режим: ребёнок")
+        Spacer(Modifier.height(18.dp))
+        OutlinedTextField(
+            value = serverUrl,
+            onValueChange = { serverUrl = it.take(200) },
+            label = { Text("Адрес облачного сервера") },
+            placeholder = { Text("https://family-api....workers.dev") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = username,
+            onValueChange = { username = it.take(24) },
+            label = { Text("Логин") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        if (isRegister) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = displayName,
+                onValueChange = { displayName = it.take(32) },
+                label = { Text("Твоё имя") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = password,
+            onValueChange = { password = it.take(128) },
+            label = { Text("Пароль Family (от 8 символов)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation()
+        )
+        Spacer(Modifier.height(14.dp))
         Button(
             onClick = {
                 scope.launch {
                     busy = true
                     error = ""
                     try {
-                        onSignedIn(FirebaseFamilyRepository.signInWithGoogle(activity))
+                        val cleanAddress = serverUrl.trim().removeSuffix("/")
+                        require(cleanAddress.startsWith("https://")) {
+                            "Укажи HTTPS-адрес Cloudflare Worker."
+                        }
+                        val result = if (isRegister) {
+                            FamilyServerApi.register(
+                                cleanAddress,
+                                role,
+                                displayName.trim(),
+                                username.trim(),
+                                password
+                            )
+                        } else {
+                            FamilyServerApi.login(cleanAddress, username.trim(), password)
+                        }
+                        onAuthenticated(cleanAddress, result)
                     } catch (e: Exception) {
-                        error = e.localizedMessage ?: "Ошибка входа Google."
+                        error = e.localizedMessage ?: "Не удалось подключиться к серверу."
                     } finally {
                         busy = false
                     }
                 }
             },
-            enabled = !busy,
+            enabled = !busy && serverUrl.isNotBlank() && username.isNotBlank() &&
+                password.length >= 8 && (!isRegister || displayName.isNotBlank()),
             modifier = Modifier.fillMaxWidth()
         ) {
-            if (busy) CircularProgressIndicator() else Text("Продолжить с Google")
+            if (busy) CircularProgressIndicator() else Text(if (isRegister) "Создать аккаунт" else "Войти")
+        }
+        TextButton(onClick = {
+            isRegister = !isRegister
+            error = ""
+        }) {
+            Text(if (isRegister) "Уже есть аккаунт? Войти" else "Нет аккаунта? Зарегистрироваться")
         }
         if (error.isNotBlank()) {
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(8.dp))
             Text(error, color = MaterialTheme.colorScheme.error)
         }
     }
@@ -265,9 +323,9 @@ private fun GoogleSignInScreen(
 
 @Composable
 private fun FamilySetupScreen(
-    role: String,
-    uid: String,
-    displayName: String,
+    serverUrl: String,
+    token: String,
+    account: FamilyAccount,
     onReady: (FamilySession) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -282,8 +340,8 @@ private fun FamilySetupScreen(
     ) {
         Text("Семья", fontSize = 27.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
-        Text("Аккаунт: $displayName")
-        if (role == "PARENT") {
+        Text("Аккаунт: ${account.displayName}")
+        if (account.role == "PARENT") {
             Spacer(Modifier.height(14.dp))
             OutlinedTextField(
                 value = familyName,
@@ -299,17 +357,19 @@ private fun FamilySetupScreen(
                         busy = true
                         error = ""
                         try {
-                            onReady(FirebaseFamilyRepository.createFamily(uid, displayName, familyName.trim()))
+                            onReady(FamilyServerApi.createFamily(serverUrl, token, familyName.trim()))
                         } catch (e: Exception) {
                             error = e.localizedMessage ?: "Не удалось создать семью."
-                        } finally { busy = false }
+                        } finally {
+                            busy = false
+                        }
                     }
                 },
                 enabled = !busy && familyName.isNotBlank(),
                 modifier = Modifier.fillMaxWidth()
             ) { Text("Создать семью") }
             Spacer(Modifier.height(14.dp))
-            Text("Или введи приглашение в существующую семью.")
+            Text("Или введи код приглашения в существующую семью.")
         } else {
             Spacer(Modifier.height(14.dp))
             Text("Попроси родителя прислать код приглашения ребёнка.")
@@ -329,13 +389,15 @@ private fun FamilySetupScreen(
                     busy = true
                     error = ""
                     try {
-                        onReady(FirebaseFamilyRepository.joinFamily(code, uid, displayName, role))
+                        onReady(FamilyServerApi.joinFamily(serverUrl, token, code))
                     } catch (e: Exception) {
                         error = e.localizedMessage ?: "Не удалось вступить в семью."
-                    } finally { busy = false }
+                    } finally {
+                        busy = false
+                    }
                 }
             },
-            enabled = !busy && code.length == 10,
+            enabled = !busy && code.length >= 8,
             modifier = Modifier.fillMaxWidth()
         ) { Text("Вступить по коду") }
         if (error.isNotBlank()) {
@@ -344,6 +406,7 @@ private fun FamilySetupScreen(
         }
     }
 }
+
 
 @Composable
 private fun RoleScreen(onRoleSelected: (String) -> Unit) {
@@ -429,6 +492,8 @@ private fun NameScreen(role: String, onContinue: (String) -> Unit) {
 private fun HomeScreen(
     session: FamilySession,
     currentUid: String,
+    serverUrl: String,
+    token: String,
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
@@ -442,20 +507,25 @@ private fun HomeScreen(
     var inviteCode by remember { mutableStateOf(session.inviteCode) }
     var error by remember { mutableStateOf("") }
 
-    DisposableEffect(session.familyId) {
-        val r = FirebaseFamilyRepository.listenReminders(session.familyId) { items ->
-            local.replaceAll(items)
-            reminders = items
-            items.filter { it.assignedToUid == currentUid && it.status == "Ожидает" }
-                .filter { it.dueAt > System.currentTimeMillis() }
-                .forEach { ReminderScheduler.schedule(context, it) }
-        }
-        val m = FirebaseFamilyRepository.listenMembers(session.familyId) { members = it }
-        val c = FirebaseFamilyRepository.listenMessages(session.familyId) { messages = it }
-        onDispose {
-            r.remove()
-            m.remove()
-            c.remove()
+    LaunchedEffect(serverUrl, token, session.familyId) {
+        while (true) {
+            try {
+                val familyInfo = FamilyServerApi.familyInfo(serverUrl, token)
+                val remoteReminders = FamilyServerApi.reminders(serverUrl, token)
+                val remoteMessages = FamilyServerApi.messages(serverUrl, token)
+                members = familyInfo.members
+                messages = remoteMessages
+                reminders = remoteReminders
+                local.replaceAll(remoteReminders)
+                remoteReminders
+                    .filter { it.assignedToUid == currentUid && it.status == "Ожидает" }
+                    .filter { it.dueAt > System.currentTimeMillis() }
+                    .forEach { ReminderScheduler.schedule(context, it) }
+                error = ""
+            } catch (e: Exception) {
+                error = e.localizedMessage ?: "Нет связи с облачным сервером. Показываю сохранённые данные."
+            }
+            kotlinx.coroutines.delay(30000L)
         }
     }
 
@@ -497,9 +567,9 @@ private fun HomeScreen(
                         }
                         scope.launch {
                             runCatching {
-                                FirebaseFamilyRepository.updateReminderStatus(session.familyId, reminder.id, status)
+                                FamilyServerApi.updateReminderStatus(serverUrl, token, reminder.id, status)
                             }.onFailure {
-                                error = it.localizedMessage ?: "Изменение сохранено локально и отправится при подключении."
+                                error = it.localizedMessage ?: "Изменение сохранено на телефоне, но пока не отправлено."
                             }
                         }
                     },
@@ -514,12 +584,11 @@ private fun HomeScreen(
                         }
                     }
                 )
-                1 -> FamilyChatScreen(messages, currentUid) { text ->
+                1 -> FamilyChatScreen(messages, currentUid) { messageText ->
                     scope.launch {
                         runCatching {
-                            FirebaseFamilyRepository.sendMessage(
-                                session.familyId, currentUid, session.displayName, text
-                            )
+                            FamilyServerApi.sendMessage(serverUrl, token, messageText)
+                            messages = FamilyServerApi.messages(serverUrl, token)
                         }.onFailure {
                             error = it.localizedMessage ?: "Не удалось отправить сообщение."
                         }
@@ -528,14 +597,17 @@ private fun HomeScreen(
                 else -> FamilyMembersScreen(session, members, inviteCode, { inviteRole ->
                     scope.launch {
                         runCatching {
-                            inviteCode = FirebaseFamilyRepository.createInvite(
-                                session.familyId, currentUid, session.familyName, inviteRole
-                            )
+                            inviteCode = FamilyServerApi.createInvite(serverUrl, token, inviteRole)
                         }.onFailure {
                             error = it.localizedMessage ?: "Не удалось создать код."
                         }
                     }
-                }, onSignOut)
+                }, {
+                    scope.launch {
+                        runCatching { FamilyServerApi.logout(serverUrl, token) }
+                        onSignOut()
+                    }
+                })
             }
         }
     }
@@ -564,24 +636,25 @@ private fun HomeScreen(
                 if (target == null) {
                     error = "Выбери участника из списка семьи."
                 } else {
-                    val reminder = local.add(title, dueAt, target.displayName, target.uid)
-                    reminders = local.getAll()
                     scope.launch {
-                        runCatching {
-                            FirebaseFamilyRepository.addReminder(
-                                session.familyId, currentUid, session.displayName, reminder
+                        try {
+                            val created = FamilyServerApi.addReminder(
+                                serverUrl, token, title, dueAt, target.uid
                             )
-                        }.onFailure {
-                            error = it.localizedMessage ?: "Напоминание оставлено на телефоне, но не отправлено семье."
+                            local.replaceAll((local.getAll().filter { it.id != created.id }) + created)
+                            reminders = local.getAll()
+                            if (target.uid == currentUid) ReminderScheduler.schedule(context, created)
+                            addDialog = false
+                        } catch (e: Exception) {
+                            error = e.localizedMessage ?: "Не удалось отправить напоминание на сервер."
                         }
                     }
-                    if (target.uid == currentUid) ReminderScheduler.schedule(context, reminder)
-                    addDialog = false
                 }
             }
         )
     }
 }
+
 
 @Composable
 private fun FamilyChatScreen(

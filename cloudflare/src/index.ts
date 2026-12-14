@@ -1,0 +1,627 @@
+interface Env {
+  DB: D1Database;
+}
+
+type UserRow = {
+  id: string;
+  username: string;
+  display_name: string;
+  role: "PARENT" | "CHILD";
+  family_id: string | null;
+  password_salt?: string;
+  password_hash?: string;
+};
+
+const encoder = new TextEncoder();
+const STATUSES = new Set(["Ожидает", "В процессе", "Готово"]);
+const INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function corsHeaders(): HeadersInit {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  };
+}
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { ...corsHeaders(), "Content-Type": "application/json; charset=utf-8" }
+  });
+}
+
+function fail(status: number, detail: string): Response {
+  return json({ detail }, status);
+}
+
+async function readBody(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const value = await request.json();
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    return value as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function randomBytes(length: number): Uint8Array {
+  return crypto.getRandomValues(new Uint8Array(length));
+}
+
+function base64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function hex(bytes: ArrayBuffer): string {
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256(value: string): Promise<string> {
+  return hex(await crypto.subtle.digest("SHA-256", encoder.encode(value)));
+}
+
+async function hashPassword(password: string, salt: Uint8Array): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
+    key,
+    256
+  );
+  return hex(bits);
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let difference = 0;
+  for (let i = 0; i < a.length; i++) difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return difference === 0;
+}
+
+function randomInviteCode(): string {
+  const bytes = randomBytes(10);
+  return Array.from(bytes, b => INVITE_ALPHABET[b % INVITE_ALPHABET.length]).join("");
+}
+
+function newId(): string {
+  return base64Url(randomBytes(18));
+}
+
+async function first<T = Record<string, unknown>>(
+  db: D1Database,
+  sql: string,
+  ...values: (string | number | null | ArrayBuffer | Uint8Array)[]
+): Promise<T | null> {
+  const statement = db.prepare(sql);
+  const bound = values.length ? statement.bind(...values) : statement;
+  return await bound.first<T>();
+}
+
+async function all<T = Record<string, unknown>>(
+  db: D1Database,
+  sql: string,
+  ...values: (string | number | null | ArrayBuffer | Uint8Array)[]
+): Promise<T[]> {
+  const statement = db.prepare(sql);
+  const bound = values.length ? statement.bind(...values) : statement;
+  const result = await bound.all<T>();
+  return result.results ?? [];
+}
+
+async function run(
+  db: D1Database,
+  sql: string,
+  ...values: (string | number | null | ArrayBuffer | Uint8Array)[]
+): Promise<D1Result> {
+  const statement = db.prepare(sql);
+  const bound = values.length ? statement.bind(...values) : statement;
+  return await bound.run();
+}
+
+async function issueSession(db: D1Database, userId: string): Promise<string> {
+  const token = base64Url(randomBytes(32));
+  const tokenHash = await sha256(token);
+  const now = Math.floor(Date.now() / 1000);
+  await run(
+    db,
+    "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+    tokenHash,
+    userId,
+    now + 30 * 24 * 60 * 60,
+    now
+  );
+  return token;
+}
+
+function authPayload(user: UserRow, token: string) {
+  return {
+    access_token: token,
+    user: {
+      uid: user.id,
+      username: user.username,
+      display_name: user.display_name,
+      role: user.role,
+      family_id: user.family_id
+    }
+  };
+}
+
+async function currentUser(request: Request, db: D1Database): Promise<UserRow | Response> {
+  const authorization = request.headers.get("Authorization") ?? "";
+  if (!authorization.startsWith("Bearer ")) {
+    return fail(401, "Нужно войти в аккаунт.");
+  }
+  const rawToken = authorization.slice(7).trim();
+  if (rawToken.length < 20) return fail(401, "Недействительный токен.");
+
+  const tokenHash = await sha256(rawToken);
+  const now = Math.floor(Date.now() / 1000);
+  const user = await first<UserRow>(
+    db,
+    `SELECT u.id, u.username, u.display_name, u.role, u.family_id
+     FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ? AND s.expires_at > ? LIMIT 1`,
+    tokenHash,
+    now
+  );
+  if (!user) return fail(401, "Сессия истекла. Войди снова.");
+  return user;
+}
+
+async function isFamilyMember(db: D1Database, familyId: string, userId: string): Promise<boolean> {
+  const row = await first(
+    db,
+    "SELECT 1 AS ok FROM members WHERE family_id = ? AND user_id = ? LIMIT 1",
+    familyId,
+    userId
+  );
+  return !!row;
+}
+
+async function createInvite(
+  db: D1Database,
+  familyId: string,
+  userId: string,
+  role: "PARENT" | "CHILD"
+): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const code = randomInviteCode();
+    try {
+      await run(
+        db,
+        `INSERT INTO invite_codes
+         (code, family_id, role, created_by, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        code,
+        familyId,
+        role,
+        userId,
+        now,
+        now + 7 * 24 * 60 * 60
+      );
+      return code;
+    } catch {
+      // Retry if a duplicate code is generated.
+    }
+  }
+  throw new Error("Could not create invite code");
+}
+
+async function handleApi(request: Request, env: Env): Promise<Response> {
+  const { DB } = env;
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+
+  if (method === "GET" && path === "/health") {
+    return json({ ok: true, service: "Family Server", version: "2.0.0", storage: "D1" });
+  }
+
+  if (method === "POST" && path === "/api/auth/register") {
+    const body = await readBody(request);
+    if (!body) return fail(400, "Некорректные данные.");
+    const username = text(body.username).toLowerCase();
+    const displayName = text(body.display_name);
+    const password = typeof body.password === "string" ? body.password : "";
+    const role = body.role;
+
+    if (!/^[a-z0-9_]{3,24}$/.test(username)) {
+      return fail(422, "Логин: 3–24 символа, латинские буквы, цифры и _.");
+    }
+    if (!displayName || displayName.length > 32) return fail(422, "Имя должно быть от 1 до 32 символов.");
+    if (password.length < 8 || password.length > 128) return fail(422, "Пароль должен содержать от 8 до 128 символов.");
+    if (role !== "PARENT" && role !== "CHILD") return fail(422, "Неизвестная роль.");
+
+    const salt = randomBytes(16);
+    const saltString = base64Url(salt);
+    const passwordHash = await hashPassword(password, salt);
+    const userId = newId();
+    const now = Math.floor(Date.now() / 1000);
+    try {
+      await run(
+        DB,
+        `INSERT INTO users
+         (id, username, display_name, role, password_salt, password_hash, family_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+        userId,
+        username,
+        displayName,
+        role,
+        saltString,
+        passwordHash,
+        now
+      );
+    } catch {
+      return fail(409, "Этот логин уже занят.");
+    }
+
+    const token = await issueSession(DB, userId);
+    const user: UserRow = {
+      id: userId,
+      username,
+      display_name: displayName,
+      role,
+      family_id: null
+    };
+    return json(authPayload(user, token), 201);
+  }
+
+  if (method === "POST" && path === "/api/auth/login") {
+    const body = await readBody(request);
+    if (!body) return fail(400, "Некорректные данные.");
+    const username = text(body.username).toLowerCase();
+    const password = typeof body.password === "string" ? body.password : "";
+    if (!username || !password) return fail(422, "Укажи логин и пароль.");
+
+    const user = await first<UserRow>(
+      DB,
+      "SELECT id, username, display_name, role, family_id, password_salt, password_hash FROM users WHERE username = ? LIMIT 1",
+      username
+    );
+    if (!user || !user.password_salt || !user.password_hash) {
+      return fail(401, "Неверный логин или пароль.");
+    }
+
+    const normalizedSalt = user.password_salt.replace(/-/g, "+").replace(/_/g, "/");
+    const paddedSalt = normalizedSalt + "=".repeat((4 - normalizedSalt.length % 4) % 4);
+    const saltBinary = atob(paddedSalt);
+    const salt = Uint8Array.from(saltBinary, c => c.charCodeAt(0));
+    const candidate = await hashPassword(password, salt);
+    if (!constantTimeEqual(candidate, user.password_hash)) {
+      return fail(401, "Неверный логин или пароль.");
+    }
+
+    const token = await issueSession(DB, user.id);
+    return json(authPayload(user, token));
+  }
+
+  if (method === "POST" && path === "/api/auth/logout") {
+    const user = await currentUser(request, DB);
+    if (user instanceof Response) return user;
+    const rawToken = (request.headers.get("Authorization") ?? "").slice(7).trim();
+    await run(
+      DB,
+      "DELETE FROM sessions WHERE token_hash = ? AND user_id = ?",
+      await sha256(rawToken),
+      user.id
+    );
+    return json({ ok: true });
+  }
+
+  const user = await currentUser(request, DB);
+  if (user instanceof Response) return user;
+
+  if (method === "GET" && path === "/api/me") {
+    return json({
+      uid: user.id,
+      username: user.username,
+      display_name: user.display_name,
+      role: user.role,
+      family_id: user.family_id
+    });
+  }
+
+  if (method === "POST" && path === "/api/families") {
+    const body = await readBody(request);
+    if (!body) return fail(400, "Некорректные данные.");
+    if (user.role !== "PARENT") return fail(403, "Создать семью может родитель.");
+    if (user.family_id) return fail(409, "Этот аккаунт уже состоит в семье.");
+    const familyName = text(body.family_name);
+    if (!familyName || familyName.length > 40) return fail(422, "Название семьи должно быть от 1 до 40 символов.");
+
+    const familyId = newId();
+    const now = Math.floor(Date.now() / 1000);
+    const inviteCode = randomInviteCode();
+    try {
+      await DB.batch([
+        DB.prepare("INSERT INTO families (id, name, created_by, created_at) VALUES (?, ?, ?, ?)")
+          .bind(familyId, familyName, user.id, now),
+        DB.prepare("INSERT INTO members (family_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)")
+          .bind(familyId, user.id, user.role, now),
+        DB.prepare("UPDATE users SET family_id = ? WHERE id = ? AND family_id IS NULL")
+          .bind(familyId, user.id),
+        DB.prepare(`INSERT INTO invite_codes
+          (code, family_id, role, created_by, created_at, expires_at)
+          VALUES (?, ?, 'CHILD', ?, ?, ?)`)
+          .bind(inviteCode, familyId, user.id, now, now + 7 * 24 * 60 * 60)
+      ]);
+    } catch {
+      return fail(409, "Не удалось создать семью. Проверь аккаунт и попробуй снова.");
+    }
+
+    return json({
+      family_id: familyId,
+      family_name: familyName,
+      role: user.role,
+      display_name: user.display_name,
+      invite_code: inviteCode
+    }, 201);
+  }
+
+  if (method === "POST" && path === "/api/families/join") {
+    const body = await readBody(request);
+    if (!body) return fail(400, "Некорректные данные.");
+    if (user.family_id) return fail(409, "Этот аккаунт уже состоит в семье.");
+    const code = text(body.invite_code).toUpperCase();
+    if (!/^[A-Z0-9]{8,10}$/.test(code)) return fail(422, "Неверный формат кода приглашения.");
+    const now = Math.floor(Date.now() / 1000);
+
+    const results: any[] = await DB.batch([
+      DB.prepare(
+        `UPDATE invite_codes SET used_by = ?
+         WHERE code = ? AND used_by IS NULL AND expires_at > ?
+           AND role = ? AND (SELECT family_id FROM users WHERE id = ?) IS NULL
+         RETURNING family_id`
+      ).bind(user.id, code, now, user.role, user.id),
+      DB.prepare(
+        `INSERT INTO members (family_id, user_id, role, joined_at)
+         SELECT family_id, ?, ?, ? FROM invite_codes WHERE code = ? AND used_by = ?`
+      ).bind(user.id, user.role, now, code, user.id),
+      DB.prepare(
+        `UPDATE users SET family_id =
+           (SELECT family_id FROM invite_codes WHERE code = ? AND used_by = ?)
+         WHERE id = ? AND family_id IS NULL`
+      ).bind(code, user.id, user.id)
+    ]);
+
+    const updatedRows = results[0]?.results ?? [];
+    if (!updatedRows.length) {
+      const invite = await first<{ role: string }>(
+        DB,
+        "SELECT role FROM invite_codes WHERE code = ? AND used_by IS NULL AND expires_at > ?",
+        code,
+        now
+      );
+      if (invite && invite.role !== user.role) {
+        const needed = invite.role === "PARENT" ? "родителя" : "ребёнка";
+        return fail(403, `Этот код предназначен для ${needed}.`);
+      }
+      return fail(404, "Код недействителен или уже использован.");
+    }
+
+    const familyId = String(updatedRows[0].family_id);
+    const family = await first<{ id: string; name: string }>(
+      DB,
+      "SELECT id, name FROM families WHERE id = ?",
+      familyId
+    );
+    if (!family) return fail(500, "Семья не найдена после вступления.");
+    return json({
+      family_id: family.id,
+      family_name: family.name,
+      role: user.role,
+      display_name: user.display_name,
+      invite_code: ""
+    });
+  }
+
+  if (method === "POST" && path === "/api/families/invites") {
+    const body = await readBody(request);
+    if (!body) return fail(400, "Некорректные данные.");
+    if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
+    if (user.role !== "PARENT") return fail(403, "Приглашения может создавать родитель.");
+    if (body.role !== "PARENT" && body.role !== "CHILD") return fail(422, "Неизвестная роль.");
+    if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    const code = await createInvite(DB, user.family_id, user.id, body.role);
+    return json({ invite_code: code, role: body.role, expires_in_days: 7 }, 201);
+  }
+
+  if (method === "GET" && path === "/api/families/me") {
+    if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
+    if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    const family = await first<{ id: string; name: string }>(
+      DB,
+      "SELECT id, name FROM families WHERE id = ?",
+      user.family_id
+    );
+    if (!family) return fail(404, "Семья не найдена.");
+    const members = await all(
+      DB,
+      `SELECT u.id AS uid, u.display_name, m.role
+       FROM members m JOIN users u ON u.id = m.user_id
+       WHERE m.family_id = ? ORDER BY m.joined_at`,
+      user.family_id
+    );
+    return json({
+      family_id: family.id,
+      family_name: family.name,
+      role: user.role,
+      display_name: user.display_name,
+      members
+    });
+  }
+
+  if (path === "/api/reminders" && method === "GET") {
+    if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
+    if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    const reminders = await all(
+      DB,
+      `SELECT id, title, due_at, assigned_to_uid, assigned_to_name,
+              created_by_uid, created_by_name, status
+       FROM reminders WHERE family_id = ? ORDER BY due_at ASC, id ASC`,
+      user.family_id
+    );
+    return json(reminders);
+  }
+
+  if (path === "/api/reminders" && method === "POST") {
+    const body = await readBody(request);
+    if (!body) return fail(400, "Некорректные данные.");
+    if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
+    const title = text(body.title);
+    const dueAt = Number(body.due_at);
+    const assignedToUid = text(body.assigned_to_uid);
+    if (!title || title.length > 100 || !Number.isSafeInteger(dueAt) || dueAt <= 0 || !assignedToUid) {
+      return fail(422, "Проверь название, время и участника напоминания.");
+    }
+    if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    const target = await first<{ id: string; display_name: string }>(
+      DB,
+      `SELECT u.id, u.display_name FROM users u
+       JOIN members m ON m.user_id = u.id
+       WHERE m.family_id = ? AND u.id = ?`,
+      user.family_id,
+      assignedToUid
+    );
+    if (!target) return fail(404, "Участник семьи не найден.");
+    if (user.role === "CHILD" && target.id !== user.id) {
+      return fail(403, "Ребёнок может создавать задачу только себе.");
+    }
+    const now = Date.now();
+    const inserted = await first<{ id: number }>(
+      DB,
+      `INSERT INTO reminders
+       (family_id, title, due_at, assigned_to_uid, assigned_to_name,
+        created_by_uid, created_by_name, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'Ожидает', ?, ?)
+       RETURNING id`,
+      user.family_id,
+      title,
+      dueAt,
+      target.id,
+      target.display_name,
+      user.id,
+      user.display_name,
+      now,
+      now
+    );
+    if (!inserted) return fail(500, "Не удалось создать напоминание.");
+    const reminder = await first(
+      DB,
+      `SELECT id, title, due_at, assigned_to_uid, assigned_to_name,
+              created_by_uid, created_by_name, status
+       FROM reminders WHERE id = ?`,
+      inserted.id
+    );
+    return json(reminder, 201);
+  }
+
+  const reminderMatch = path.match(/^\/api\/reminders\/(\d+)$/);
+  if (method === "PATCH" && reminderMatch) {
+    const body = await readBody(request);
+    if (!body) return fail(400, "Некорректные данные.");
+    if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
+    const reminderId = Number(reminderMatch[1]);
+    const status = text(body.status);
+    if (!STATUSES.has(status)) return fail(422, "Неизвестный этап напоминания.");
+    if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    const reminder = await first<{ assigned_to_uid: string }>(
+      DB,
+      "SELECT assigned_to_uid FROM reminders WHERE id = ? AND family_id = ?",
+      reminderId,
+      user.family_id
+    );
+    if (!reminder) return fail(404, "Напоминание не найдено.");
+    if (user.role === "CHILD" && reminder.assigned_to_uid !== user.id) {
+      return fail(403, "Это напоминание назначено другому участнику.");
+    }
+    await run(
+      DB,
+      "UPDATE reminders SET status = ?, updated_at = ? WHERE id = ? AND family_id = ?",
+      status,
+      Date.now(),
+      reminderId,
+      user.family_id
+    );
+    const updated = await first(
+      DB,
+      `SELECT id, title, due_at, assigned_to_uid, assigned_to_name,
+              created_by_uid, created_by_name, status
+       FROM reminders WHERE id = ?`,
+      reminderId
+    );
+    return json(updated);
+  }
+
+  if (path === "/api/messages" && method === "GET") {
+    if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
+    if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    const afterId = Math.max(0, Number(url.searchParams.get("after_id") ?? "0") || 0);
+    const rows = await all(
+      DB,
+      `SELECT id, sender_uid, sender_name, text, created_at
+       FROM messages WHERE family_id = ? AND id > ?
+       ORDER BY id DESC LIMIT 100`,
+      user.family_id,
+      afterId
+    );
+    return json(rows.reverse());
+  }
+
+  if (path === "/api/messages" && method === "POST") {
+    const body = await readBody(request);
+    if (!body) return fail(400, "Некорректные данные.");
+    if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
+    const messageText = text(body.text);
+    if (!messageText || messageText.length > 1000) return fail(422, "Сообщение должно содержать от 1 до 1000 символов.");
+    if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    const inserted = await first<{ id: number }>(
+      DB,
+      `INSERT INTO messages (family_id, sender_uid, sender_name, text, created_at)
+       VALUES (?, ?, ?, ?, ?) RETURNING id`,
+      user.family_id,
+      user.id,
+      user.display_name,
+      messageText,
+      Date.now()
+    );
+    if (!inserted) return fail(500, "Не удалось отправить сообщение.");
+    const message = await first(
+      DB,
+      "SELECT id, sender_uid, sender_name, text, created_at FROM messages WHERE id = ?",
+      inserted.id
+    );
+    return json(message, 201);
+  }
+
+  return fail(404, "Маршрут не найден.");
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeaders() });
+    }
+    try {
+      return await handleApi(request, env);
+    } catch (error) {
+      console.error("Family Worker error:", error);
+      return fail(500, "Внутренняя ошибка сервера. Попробуй позже.");
+    }
+  }
+};
