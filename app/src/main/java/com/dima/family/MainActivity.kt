@@ -652,6 +652,7 @@ private fun FamilyMembersScreen(
     onInvite: (String) -> Unit,
     onSignOut: () -> Unit
 ) {
+    val context = LocalContext.current
     Column(
         Modifier.fillMaxSize().padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -686,7 +687,7 @@ private fun FamilyMembersScreen(
                         OutlinedButton(
                             onClick = {
                                 val clipboard = android.content.ClipData.newPlainText("Family invite code", inviteCode)
-                                val manager = LocalContext.current.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                                 manager.setPrimaryClip(clipboard)
                             },
                             modifier = Modifier.fillMaxWidth()
