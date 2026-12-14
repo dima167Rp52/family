@@ -74,6 +74,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import android.media.AudioManager
 import android.os.IBinder
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.material3.CircularProgressIndicator
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -104,44 +110,237 @@ private val familyColors = lightColorScheme(
 @Composable
 private fun FamilyApp() {
     val context = LocalContext.current
-    val preferences = remember {
-        context.getSharedPreferences("family_profile", Context.MODE_PRIVATE)
+    val prefs = remember { context.getSharedPreferences("family_profile", Context.MODE_PRIVATE) }
+    val configured = remember { FirebaseFamilyRepository.isConfigured(context) }
+
+    var role by remember { mutableStateOf(prefs.getString("role", null)) }
+    var displayName by remember { mutableStateOf(prefs.getString("display_name", "") ?: "") }
+    var user by remember {
+        mutableStateOf(if (configured) runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull() else null)
+    }
+    var family by remember { mutableStateOf<FamilySession?>(null) }
+    var loading by remember { mutableStateOf(false) }
+
+    LaunchedEffect(user?.uid) {
+        val signedIn = user ?: return@LaunchedEffect
+        loading = true
+        try {
+            val restored = FirebaseFamilyRepository.restoreSession(signedIn.uid)
+            if (restored != null) {
+                family = restored
+                role = restored.role
+                displayName = restored.displayName
+                prefs.edit()
+                    .putString("role", restored.role)
+                    .putString("display_name", restored.displayName)
+                    .putString("family_id", restored.familyId)
+                    .apply()
+            } else if (displayName.isBlank()) {
+                displayName = signedIn.displayName.orEmpty()
+            }
+        } catch (_: Exception) {
+            // The user can retry joining or creating a family.
+        } finally {
+            loading = false
+        }
     }
 
-    var role by remember { mutableStateOf(preferences.getString("role", null)) }
-    var displayName by remember { mutableStateOf(preferences.getString("display_name", "") ?: "") }
-
     MaterialTheme(colorScheme = familyColors) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background
-        ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             when {
-                role == null -> RoleScreen(
-                    onRoleSelected = { selectedRole ->
-                        preferences.edit().putString("role", selectedRole).apply()
-                        role = selectedRole
+                role == null -> RoleScreen { selected ->
+                    prefs.edit().putString("role", selected).apply()
+                    role = selected
+                }
+                !configured -> FirebaseSetupScreen()
+                user == null -> GoogleSignInScreen(
+                    role = role ?: "CHILD",
+                    onSignedIn = { signedIn ->
+                        user = signedIn
+                        if (displayName.isBlank()) displayName = signedIn.displayName.orEmpty()
                     }
                 )
-
-                displayName.isBlank() -> NameScreen(
+                loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+                displayName.isBlank() -> NameScreen(role ?: "CHILD") { name ->
+                    prefs.edit().putString("display_name", name).apply()
+                    displayName = name
+                }
+                family == null -> FamilySetupScreen(
                     role = role ?: "CHILD",
-                    onContinue = { enteredName ->
-                        preferences.edit().putString("display_name", enteredName).apply()
-                        displayName = enteredName
-                    }
-                )
-
-                else -> HomeScreen(
-                    role = role ?: "CHILD",
+                    uid = user!!.uid,
                     displayName = displayName,
-                    onChangeProfile = {
-                        preferences.edit().remove("role").remove("display_name").apply()
+                    onReady = { session ->
+                        family = session
+                        role = session.role
+                        displayName = session.displayName
+                        prefs.edit()
+                            .putString("role", session.role)
+                            .putString("display_name", session.displayName)
+                            .putString("family_id", session.familyId)
+                            .apply()
+                    }
+                )
+                else -> HomeScreen(
+                    session = family!!,
+                    currentUid = user!!.uid,
+                    onSignOut = {
+                        FirebaseAuth.getInstance().signOut()
+                        prefs.edit().remove("role").remove("display_name").remove("family_id").apply()
+                        family = null
+                        user = null
                         role = null
                         displayName = ""
                     }
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun FirebaseSetupScreen() {
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text("Подключение Family", fontSize = 27.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(12.dp))
+        Text("Для Google-входа и обмена данными создай Firebase-проект и зарегистрируй Android-приложение.")
+        Spacer(Modifier.height(10.dp))
+        Text("Package name: com.dima.family", fontWeight = FontWeight.Bold)
+        Text("Включи Google в Authentication, создай базу Cloud Firestore, скачай google-services.json и положи его в папку app проекта.")
+        Text("Затем опубликуй правила безопасности из файла firestore.rules.")
+        Spacer(Modifier.height(10.dp))
+        Text("Файл конфигурации не включён в GitHub: он должен относиться к твоему Firebase-проекту.")
+    }
+}
+
+@Composable
+private fun GoogleSignInScreen(
+    role: String,
+    onSignedIn: (FirebaseUser) -> Unit
+) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text("Family", fontSize = 38.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(12.dp))
+        Text("Режим: ${if (role == "PARENT") "Родитель" else "Ребёнок"}")
+        Spacer(Modifier.height(20.dp))
+        Button(
+            onClick = {
+                scope.launch {
+                    busy = true
+                    error = ""
+                    try {
+                        onSignedIn(FirebaseFamilyRepository.signInWithGoogle(activity))
+                    } catch (e: Exception) {
+                        error = e.localizedMessage ?: "Ошибка входа Google."
+                    } finally {
+                        busy = false
+                    }
+                }
+            },
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (busy) CircularProgressIndicator() else Text("Продолжить с Google")
+        }
+        if (error.isNotBlank()) {
+            Spacer(Modifier.height(12.dp))
+            Text(error, color = MaterialTheme.colorScheme.error)
+        }
+    }
+}
+
+@Composable
+private fun FamilySetupScreen(
+    role: String,
+    uid: String,
+    displayName: String,
+    onReady: (FamilySession) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var familyName by remember { mutableStateOf("Моя семья") }
+    var code by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text("Семья", fontSize = 27.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        Text("Аккаунт: $displayName")
+        if (role == "PARENT") {
+            Spacer(Modifier.height(14.dp))
+            OutlinedTextField(
+                value = familyName,
+                onValueChange = { familyName = it.take(40) },
+                label = { Text("Название семьи") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = {
+                    scope.launch {
+                        busy = true
+                        error = ""
+                        try {
+                            onReady(FirebaseFamilyRepository.createFamily(uid, displayName, familyName.trim()))
+                        } catch (e: Exception) {
+                            error = e.localizedMessage ?: "Не удалось создать семью."
+                        } finally { busy = false }
+                    }
+                },
+                enabled = !busy && familyName.isNotBlank(),
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Создать семью") }
+            Spacer(Modifier.height(14.dp))
+            Text("Или введи приглашение в существующую семью.")
+        } else {
+            Spacer(Modifier.height(14.dp))
+            Text("Попроси родителя прислать код приглашения ребёнка.")
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = code,
+            onValueChange = { value -> code = value.uppercase().filter { it.isLetterOrDigit() }.take(10) },
+            label = { Text("Код приглашения") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    busy = true
+                    error = ""
+                    try {
+                        onReady(FirebaseFamilyRepository.joinFamily(code, uid, displayName, role))
+                    } catch (e: Exception) {
+                        error = e.localizedMessage ?: "Не удалось вступить в семью."
+                    } finally { busy = false }
+                }
+            },
+            enabled = !busy && code.length == 10,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Вступить по коду") }
+        if (error.isNotBlank()) {
+            Spacer(Modifier.height(12.dp))
+            Text(error, color = MaterialTheme.colorScheme.error)
         }
     }
 }
@@ -228,20 +427,35 @@ private fun NameScreen(role: String, onContinue: (String) -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeScreen(
-    role: String,
-    displayName: String,
-    onChangeProfile: () -> Unit
+    session: FamilySession,
+    currentUid: String,
+    onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
-    val repository = remember { ReminderRepository(context) }
-    var reminders by remember { mutableStateOf(repository.getAll()) }
-    var selectedTab by remember { mutableStateOf(0) }
-    var showAddDialog by remember { mutableStateOf(false) }
+    val local = remember { ReminderRepository(context) }
+    val scope = rememberCoroutineScope()
+    var reminders by remember { mutableStateOf(local.getAll()) }
+    var members by remember { mutableStateOf<List<FamilyMember>>(emptyList()) }
+    var messages by remember { mutableStateOf<List<FamilyMessage>>(emptyList()) }
+    var tab by remember { mutableStateOf(0) }
+    var addDialog by remember { mutableStateOf(false) }
+    var inviteCode by remember { mutableStateOf(session.inviteCode) }
+    var error by remember { mutableStateOf("") }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            kotlinx.coroutines.delay(1500)
-            reminders = repository.getAll()
+    DisposableEffect(session.familyId) {
+        val r = FirebaseFamilyRepository.listenReminders(session.familyId) { items ->
+            local.replaceAll(items)
+            reminders = items
+            items.filter { it.assignedToUid == currentUid && it.status == "Ожидает" }
+                .filter { it.dueAt > System.currentTimeMillis() }
+                .forEach { ReminderScheduler.schedule(context, it) }
+        }
+        val m = FirebaseFamilyRepository.listenMembers(session.familyId) { members = it }
+        val c = FirebaseFamilyRepository.listenMessages(session.familyId) { messages = it }
+        onDispose {
+            r.remove()
+            m.remove()
+            c.remove()
         }
     }
 
@@ -251,96 +465,223 @@ private fun HomeScreen(
                 title = {
                     Column {
                         Text("Family")
-                        Text(
-                            text = if (role == "PARENT") "Родитель · $displayName" else "Ребёнок · $displayName",
-                            fontSize = 12.sp,
-                            color = Color.Gray
-                        )
+                        Text("${session.familyName} · ${session.displayName}", fontSize = 12.sp, color = Color.Gray)
                     }
                 }
             )
         },
         bottomBar = {
             NavigationBar {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Text("✓") },
-                    label = { Text("Задачи") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = { Text("✉") },
-                    label = { Text("Чат") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = { Text("⌂") },
-                    label = { Text("Семья") }
-                )
+                NavigationBarItem(tab == 0, { tab = 0 }, icon = { Text("✓") }, label = { Text("Задачи") })
+                NavigationBarItem(tab == 1, { tab = 1 }, icon = { Text("✉") }, label = { Text("Чат") })
+                NavigationBarItem(tab == 2, { tab = 2 }, icon = { Text("⌂") }, label = { Text("Семья") })
             }
         }
     ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
-            when (selectedTab) {
+        Box(Modifier.fillMaxSize().padding(padding)) {
+            when (tab) {
                 0 -> ReminderListScreen(
                     reminders = reminders,
-                    role = role,
-                    onAdd = { showAddDialog = true },
+                    role = session.role,
+                    onAdd = { addDialog = true },
                     onStatusChange = { reminder, status ->
-                        repository.setStatus(reminder.id, status)
-                        reminders = repository.getAll()
+                        local.setStatus(reminder.id, status)
+                        reminders = local.getAll()
                         if (status == "В процессе") {
+                            ReminderAlarmService.stopSound()
                             ReminderNotifications.showProgress(context, reminder.copy(status = status))
                         } else if (status == "Готово") {
                             context.getSystemService(NotificationManager::class.java)
                                 .cancel(ReminderNotifications.notificationId(reminder.id))
                             context.stopService(Intent(context, ReminderAlarmService::class.java))
                         }
+                        scope.launch {
+                            runCatching {
+                                FirebaseFamilyRepository.updateReminderStatus(session.familyId, reminder.id, status)
+                            }.onFailure {
+                                error = it.localizedMessage ?: "Изменение сохранено локально и отправится при подключении."
+                            }
+                        }
                     },
                     onOpenAlarmSettings = {
                         if (Build.VERSION.SDK_INT >= 31) {
-                            val intent = Intent(
-                                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-                                android.net.Uri.parse("package:${context.packageName}")
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                    android.net.Uri.parse("package:${context.packageName}")
+                                )
                             )
-                            context.startActivity(intent)
                         }
                     }
                 )
-
-                1 -> PlaceholderScreen(
-                    title = "Семейный чат",
-                    message = "Здесь будут сообщения между родителями и ребёнком. Для переписки между разными телефонами нужно подключить семейную синхронизацию."
-                )
-
-                else -> FamilyPlaceholderScreen(
-                    role = role,
-                    displayName = displayName,
-                    onChangeProfile = onChangeProfile
-                )
+                1 -> FamilyChatScreen(messages, currentUid) { text ->
+                    scope.launch {
+                        runCatching {
+                            FirebaseFamilyRepository.sendMessage(
+                                session.familyId, currentUid, session.displayName, text
+                            )
+                        }.onFailure {
+                            error = it.localizedMessage ?: "Не удалось отправить сообщение."
+                        }
+                    }
+                }
+                else -> FamilyMembersScreen(session, members, { inviteRole ->
+                    scope.launch {
+                        runCatching {
+                            inviteCode = FirebaseFamilyRepository.createInvite(
+                                session.familyId, currentUid, session.familyName, inviteRole
+                            )
+                        }.onFailure {
+                            error = it.localizedMessage ?: "Не удалось создать код."
+                        }
+                    }
+                }, onSignOut)
             }
         }
     }
 
-    if (showAddDialog) {
+    if (error.isNotBlank()) {
+        AlertDialog(
+            onDismissRequest = { error = "" },
+            title = { Text("Family") },
+            text = { Text(error) },
+            confirmButton = { TextButton(onClick = { error = "" }) { Text("Понятно") } }
+        )
+    }
+
+    if (addDialog) {
         ReminderDialog(
-            role = role,
-            displayName = displayName,
-            onDismiss = { showAddDialog = false },
+            role = session.role,
+            displayName = session.displayName,
+            members = members,
+            onDismiss = { addDialog = false },
             onSave = { title, dueAt, assignedTo ->
-                val reminder = repository.add(title, dueAt, assignedTo)
-                ReminderScheduler.schedule(context, reminder)
-                reminders = repository.getAll()
-                showAddDialog = false
+                val target = if (session.role == "CHILD") {
+                    members.firstOrNull { it.uid == currentUid }
+                } else {
+                    members.firstOrNull { it.displayName.equals(assignedTo, ignoreCase = true) }
+                }
+                if (target == null) {
+                    error = "Выбери участника из списка семьи."
+                } else {
+                    val reminder = local.add(title, dueAt, target.displayName, target.uid)
+                    reminders = local.getAll()
+                    scope.launch {
+                        runCatching {
+                            FirebaseFamilyRepository.addReminder(
+                                session.familyId, currentUid, session.displayName, reminder
+                            )
+                        }.onFailure {
+                            error = it.localizedMessage ?: "Напоминание оставлено на телефоне, но не отправлено семье."
+                        }
+                    }
+                    if (target.uid == currentUid) ReminderScheduler.schedule(context, reminder)
+                    addDialog = false
+                }
             }
         )
+    }
+}
+
+@Composable
+private fun FamilyChatScreen(
+    messages: List<FamilyMessage>,
+    currentUid: String,
+    onSend: (String) -> Unit
+) {
+    var input by remember { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().padding(14.dp)) {
+        Text("Семейный чат", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        if (messages.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text("Пока нет сообщений")
+            }
+        } else {
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(messages, key = { it.id }) { message ->
+                    Card(
+                        Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (message.senderUid == currentUid) Color(0xFFEAF0F7) else Color.White
+                        )
+                    ) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(message.senderName, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text(message.text)
+                            Text(
+                                SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(message.createdAt),
+                                color = Color.Gray,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = input,
+                onValueChange = { input = it.take(1000) },
+                label = { Text("Сообщение") },
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = {
+                    val text = input.trim()
+                    if (text.isNotEmpty()) {
+                        onSend(text)
+                        input = ""
+                    }
+                },
+                enabled = input.isNotBlank()
+            ) { Text("Отправить") }
+        }
+    }
+}
+
+@Composable
+private fun FamilyMembersScreen(
+    session: FamilySession,
+    members: List<FamilyMember>,
+    onInvite: (String) -> Unit,
+    onSignOut: () -> Unit
+) {
+    Column(
+        Modifier.fillMaxSize().padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(session.familyName, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        Text("Участники семьи", fontWeight = FontWeight.SemiBold)
+        if (members.isEmpty()) Text("Загружаем участников…")
+        members.forEach { member ->
+            Card(Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(member.displayName)
+                    Text(if (member.role == "PARENT") "Родитель" else "Ребёнок")
+                }
+            }
+        }
+        if (session.role == "PARENT") {
+            Text("Создать приглашение")
+            Button(onClick = { onInvite("CHILD") }, modifier = Modifier.fillMaxWidth()) {
+                Text("Код для ребёнка")
+            }
+            OutlinedButton(onClick = { onInvite("PARENT") }, modifier = Modifier.fillMaxWidth()) {
+                Text("Код для родителя")
+            }
+            Text("Последний код: ${session.inviteCode.ifBlank { "создай новый выше" }}")
+        }
+        OutlinedButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) {
+            Text("Выйти из аккаунта")
+        }
     }
 }
 
@@ -368,9 +709,9 @@ private fun ReminderListScreen(
             shape = RoundedCornerShape(16.dp)
         ) {
             Column(Modifier.padding(14.dp)) {
-                Text("Локальный режим", fontWeight = FontWeight.Bold)
+                Text("Семейная синхронизация", fontWeight = FontWeight.Bold)
                 Text(
-                    "Напоминания сохраняются на этом телефоне и могут срабатывать без интернета. На другие устройства они пока не передаются.",
+                    "Сохранённые задачи и этапы доступны офлайн и синхронизируются между участниками при подключении к сети.",
                     fontSize = 13.sp
                 )
             }
@@ -479,6 +820,7 @@ private fun ReminderCard(
 private fun ReminderDialog(
     role: String,
     displayName: String,
+    members: List<FamilyMember>,
     onDismiss: () -> Unit,
     onSave: (String, Long, String) -> Unit
 ) {
@@ -500,10 +842,11 @@ private fun ReminderDialog(
                 )
 
                 if (role == "PARENT") {
+                    Text("Участники: ${members.joinToString(", ") { it.displayName }}")
                     OutlinedTextField(
                         value = assignedTo,
                         onValueChange = { assignedTo = it.take(32) },
-                        label = { Text("Кому (имя ребёнка)") },
+                        label = { Text("Кому (имя участника)") },
                         modifier = Modifier.fillMaxWidth()
                     )
                 } else {
@@ -555,7 +898,7 @@ private fun ReminderDialog(
                     }
                 },
                 enabled = title.trim().isNotEmpty() &&
-                    (role != "PARENT" || assignedTo.trim().isNotEmpty())
+                    (role != "PARENT" || members.any { it.displayName.equals(assignedTo.trim(), ignoreCase = true) })
             ) {
                 Text("Создать")
             }
@@ -619,7 +962,8 @@ data class FamilyReminder(
     val title: String,
     val dueAt: Long,
     val assignedTo: String,
-    val status: String
+    val status: String,
+    val assignedToUid: String = ""
 )
 
 class ReminderRepository(context: Context) {
@@ -636,7 +980,8 @@ class ReminderRepository(context: Context) {
                     title = item.optString("title"),
                     dueAt = item.optLong("dueAt"),
                     assignedTo = item.optString("assignedTo"),
-                    status = item.optString("status", "Ожидает")
+                    status = item.optString("status", "Ожидает"),
+                    assignedToUid = item.optString("assignedToUid", "")
                 )
             }
         } catch (_: Exception) {
@@ -644,13 +989,14 @@ class ReminderRepository(context: Context) {
         }
     }
 
-    fun add(title: String, dueAt: Long, assignedTo: String): FamilyReminder {
+    fun add(title: String, dueAt: Long, assignedTo: String, assignedToUid: String = ""): FamilyReminder {
         val reminder = FamilyReminder(
             id = System.currentTimeMillis(),
             title = title,
             dueAt = dueAt,
             assignedTo = assignedTo,
-            status = "Ожидает"
+            status = "Ожидает",
+            assignedToUid = assignedToUid
         )
         save(getAll() + reminder)
         return reminder
@@ -658,6 +1004,10 @@ class ReminderRepository(context: Context) {
 
     fun setStatus(id: Long, status: String) {
         save(getAll().map { if (it.id == id) it.copy(status = status) else it })
+    }
+
+    fun replaceAll(items: List<FamilyReminder>) {
+        save(items)
     }
 
     private fun save(items: List<FamilyReminder>) {
@@ -670,6 +1020,7 @@ class ReminderRepository(context: Context) {
                     .put("dueAt", reminder.dueAt)
                     .put("assignedTo", reminder.assignedTo)
                     .put("status", reminder.status)
+                    .put("assignedToUid", reminder.assignedToUid)
             )
         }
         preferences.edit().putString("items", array.toString()).apply()
