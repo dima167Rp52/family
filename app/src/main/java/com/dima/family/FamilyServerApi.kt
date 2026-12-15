@@ -301,6 +301,10 @@ object FamilyServerApi {
         request(serverUrl, "/api/reminders/$reminderId", "PATCH", token, body)
     }
 
+    suspend fun deleteReminder(serverUrl: String, token: String, reminderId: Long) {
+        request(serverUrl, "/api/reminders/$reminderId", "DELETE", token)
+    }
+
     suspend fun messages(serverUrl: String, token: String): List<FamilyMessage> {
         val array = JSONArray(request(serverUrl, "/api/messages", token = token))
         return (0 until array.length()).mapNotNull { index ->
