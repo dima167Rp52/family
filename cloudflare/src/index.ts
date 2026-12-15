@@ -404,25 +404,47 @@ function firstRepeatOccurrence(chosenAt: number, repeatDays: number, timeZone: s
 
 async function advanceRecurringReminders(db: D1Database): Promise<void> {
   const now = Date.now();
-  const due = await all<{ id: number; due_at: number; next_due_at: number; repeat_days: number; time_zone: string }>(
+  // Read all repeating reminders, including the next occurrence that is still
+  // in the future. It must be promoted at the start of its local calendar day.
+  const recurring = await all<{ id: number; due_at: number; next_due_at: number; repeat_days: number; time_zone: string }>(
     db,
-    "SELECT id, due_at, next_due_at, repeat_days, time_zone FROM reminders WHERE repeat_days > 0 AND next_due_at IS NOT NULL AND next_due_at <= ?",
-    now
+    "SELECT id, due_at, next_due_at, repeat_days, time_zone FROM reminders WHERE repeat_days > 0 AND next_due_at IS NOT NULL",
   );
-  for (const reminder of due) {
+
+  for (const reminder of recurring) {
     let dueAt = reminder.due_at;
     let nextDueAt = reminder.next_due_at;
     let advances = 0;
+
+    // Catch up any occurrences whose scheduled time has already passed.
     while (nextDueAt <= now && advances < 520) {
       dueAt = nextDueAt;
       nextDueAt = nextRepeatOccurrence(dueAt, reminder.repeat_days, reminder.time_zone);
       advances++;
     }
-    await run(
-      db,
-      "UPDATE reminders SET due_at = ?, next_due_at = ?, status = 'Ожидает', updated_at = ? WHERE id = ? AND next_due_at = ?",
-      dueAt, nextDueAt, now, reminder.id, reminder.next_due_at
-    );
+
+    // At local midnight, promote today's occurrence even though its alarm time
+    // has not arrived yet. This resets the task status for the new weekday and
+    // leaves dueAt set to today's scheduled time (for example, 21:00).
+    const today = zonedDateParts(now, reminder.time_zone);
+    const nextLocal = zonedDateParts(nextDueAt, reminder.time_zone);
+    const isNextOccurrenceToday =
+      today.year === nextLocal.year &&
+      today.month === nextLocal.month &&
+      today.day === nextLocal.day;
+
+    if (isNextOccurrenceToday) {
+      dueAt = nextDueAt;
+      nextDueAt = nextRepeatOccurrence(dueAt, reminder.repeat_days, reminder.time_zone);
+    }
+
+    if (dueAt !== reminder.due_at || nextDueAt !== reminder.next_due_at) {
+      await run(
+        db,
+        "UPDATE reminders SET due_at = ?, next_due_at = ?, status = 'Ожидает', updated_at = ? WHERE id = ? AND next_due_at = ?",
+        dueAt, nextDueAt, now, reminder.id, reminder.next_due_at
+      );
+    }
   }
 }
 
