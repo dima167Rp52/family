@@ -1541,14 +1541,17 @@ private object ReminderScheduler {
     }
 
     fun schedule(context: Context, reminder: FamilyReminder) {
+        val firedAt = lastFiredAt(context, reminder.id)
+        // Once the current weekly occurrence has fired, restore the next weekday,
+        // including after a device reboot or app restart.
         val targetAt = if (
             reminder.repeatDays > 0 &&
-            reminder.status != "Ожидает" &&
-            reminder.nextDueAt != null
+            reminder.nextDueAt != null &&
+            firedAt >= reminder.dueAt
         ) reminder.nextDueAt else reminder.dueAt
 
         // Do not repeatedly replay the same overdue occurrence after its alarm was delivered.
-        if (targetAt <= System.currentTimeMillis() && lastFiredAt(context, reminder.id) >= targetAt) {
+        if (targetAt <= System.currentTimeMillis() && firedAt >= targetAt) {
             return
         }
         scheduleAt(context, reminder.id, targetAt, reminder.repeatDays, reminder.timeZone)
