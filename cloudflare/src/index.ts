@@ -618,7 +618,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
 
     let fileName = "file";
     try {
-      fileName = decodeURIComponent(request.headers.get("X-File-Name") ?? "file");
+      fileName = decodeURIComponent((request.headers.get("X-File-Name") ?? "file").replace(/\+/g, " "));
     } catch {
       return fail(422, "Некорректное имя файла.");
     }
