@@ -540,6 +540,15 @@ private fun HomeScreen(
     }
 
     LaunchedEffect(serverUrl, token, session.familyId) {
+        fun restoreLocalAlarms() {
+            if (session.role != "CHILD") return
+            local.getAll()
+                .filter { it.assignedToUid == currentUid }
+                .filter { it.status == "Ожидает" || (it.repeatDays > 0 && it.nextDueAt != null) }
+                .forEach { ReminderScheduler.schedule(context, it) }
+        }
+
+        restoreLocalAlarms()
         while (true) {
             try {
                 val familyInfo = FamilyServerApi.familyInfo(serverUrl, token)
@@ -558,8 +567,8 @@ private fun HomeScreen(
                 local.replaceAll(remoteReminders)
                 if (session.role == "CHILD") {
                     remoteReminders
-                        .filter { it.assignedToUid == currentUid && it.status == "Ожидает" }
-                        .filter { it.dueAt > System.currentTimeMillis() }
+                        .filter { it.assignedToUid == currentUid }
+                        .filter { it.status == "Ожидает" || (it.repeatDays > 0 && it.nextDueAt != null) }
                         .forEach { ReminderScheduler.schedule(context, it) }
                 }
                 error = ""
@@ -1153,6 +1162,15 @@ private fun ReminderCard(
     onDelete: () -> Unit
 ) {
     var showDeleteConfirmation by remember(reminder.id) { mutableStateOf(false) }
+    var currentTime by remember(reminder.id) { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(reminder.id) {
+        while (true) {
+            currentTime = System.currentTimeMillis()
+            kotlinx.coroutines.delay(1000L)
+        }
+    }
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -1181,7 +1199,7 @@ private fun ReminderCard(
             if (role == "CHILD" && reminder.assignedToUid == currentUid) when (reminder.status) {
                 "Ожидает" -> Button(
                     onClick = { onStatusChange("В процессе") },
-                    enabled = reminder.dueAt <= System.currentTimeMillis(),
+                    enabled = reminder.dueAt <= currentTime,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Сделаю")
@@ -1513,8 +1531,27 @@ private object ReminderScheduler {
         }
     }
 
+    private fun lastFiredAt(context: Context, id: Long): Long =
+        context.getSharedPreferences("family_alarm_state", Context.MODE_PRIVATE)
+            .getLong("fired_$id", 0L)
+
+    fun markDelivered(context: Context, id: Long, occurrenceAt: Long) {
+        context.getSharedPreferences("family_alarm_state", Context.MODE_PRIVATE)
+            .edit().putLong("fired_$id", occurrenceAt).apply()
+    }
+
     fun schedule(context: Context, reminder: FamilyReminder) {
-        scheduleAt(context, reminder.id, reminder.dueAt, reminder.repeatDays, reminder.timeZone)
+        val targetAt = if (
+            reminder.repeatDays > 0 &&
+            reminder.status != "Ожидает" &&
+            reminder.nextDueAt != null
+        ) reminder.nextDueAt else reminder.dueAt
+
+        // Do not repeatedly replay the same overdue occurrence after its alarm was delivered.
+        if (targetAt <= System.currentTimeMillis() && lastFiredAt(context, reminder.id) >= targetAt) {
+            return
+        }
+        scheduleAt(context, reminder.id, targetAt, reminder.repeatDays, reminder.timeZone)
     }
 
     fun scheduleNext(context: Context, id: Long, afterAt: Long, repeatDays: Int, timeZone: String): Long? {
@@ -1665,6 +1702,9 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         val id = intent.getLongExtra("reminder_id", -1L)
         if (id <= 0L) return
 
+        val occurrenceAt = intent.getLongExtra("occurrence_due_at", 0L)
+        if (occurrenceAt > 0L) ReminderScheduler.markDelivered(context, id, occurrenceAt)
+
         val role = context.getSharedPreferences("family_profile", Context.MODE_PRIVATE)
             .getString("role", null)
         if (role != "CHILD") return
@@ -1781,23 +1821,20 @@ class ReminderAlarmService : android.app.Service() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        if (intent.action !in setOf(
+                Intent.ACTION_BOOT_COMPLETED,
+                Intent.ACTION_MY_PACKAGE_REPLACED,
+                Intent.ACTION_TIME_CHANGED,
+                Intent.ACTION_TIMEZONE_CHANGED
+            )
+        ) return
         val role = context.getSharedPreferences("family_profile", Context.MODE_PRIVATE)
             .getString("role", null)
         if (role != "CHILD") return
 
         ReminderRepository(context)
             .getAll()
-            .filter { it.repeatDays > 0 || it.status == "Ожидает" }
-            .forEach { reminder ->
-                val triggerAt = if (
-                    reminder.repeatDays > 0 &&
-                    reminder.status != "Ожидает" &&
-                    reminder.nextDueAt != null
-                ) reminder.nextDueAt else reminder.dueAt
-                ReminderScheduler.scheduleAt(
-                    context, reminder.id, triggerAt, reminder.repeatDays, reminder.timeZone
-                )
-            }
+            .filter { it.status == "Ожидает" || (it.repeatDays > 0 && it.nextDueAt != null) }
+            .forEach { reminder -> ReminderScheduler.schedule(context, reminder) }
     }
 }
