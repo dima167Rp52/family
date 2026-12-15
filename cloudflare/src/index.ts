@@ -340,11 +340,97 @@ async function createInvite(
   throw new Error("Could not create invite code");
 }
 
+
+function zonedDateParts(timestamp: number, timeZone: string) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+  }).formatToParts(new Date(timestamp));
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return {
+    year: Number(values.year), month: Number(values.month), day: Number(values.day),
+    hour: Number(values.hour), minute: Number(values.minute), second: Number(values.second)
+  };
+}
+
+function localDateTimeToEpoch(year: number, month: number, day: number, hour: number, minute: number, second: number, timeZone: string): number {
+  const target = Date.UTC(year, month - 1, day, hour, minute, second);
+  let guess = target;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const actual = zonedDateParts(guess, timeZone);
+    const represented = Date.UTC(actual.year, actual.month - 1, actual.day, actual.hour, actual.minute, actual.second);
+    const difference = target - represented;
+    guess += difference;
+    if (difference === 0) break;
+  }
+  return guess;
+}
+
+function repeatDayBit(year: number, month: number, day: number): number {
+  const utcDay = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  return 1 << ((utcDay + 6) % 7);
+}
+
+function nextRepeatOccurrence(afterAt: number, repeatDays: number, timeZone: string): number {
+  const local = zonedDateParts(afterAt, timeZone);
+  for (let offset = 1; offset <= 7; offset++) {
+    const date = new Date(Date.UTC(local.year, local.month - 1, local.day + offset));
+    const year = date.getUTCFullYear();
+    const month = date.getUTCMonth() + 1;
+    const day = date.getUTCDate();
+    if ((repeatDays & repeatDayBit(year, month, day)) === 0) continue;
+    return localDateTimeToEpoch(year, month, day, local.hour, local.minute, local.second, timeZone);
+  }
+  throw new Error("No weekday selected for repeating reminder.");
+}
+
+function firstRepeatOccurrence(chosenAt: number, repeatDays: number, timeZone: string, now: number): number {
+  const chosen = zonedDateParts(chosenAt, timeZone);
+  const current = zonedDateParts(now, timeZone);
+  const chosenDate = Date.UTC(chosen.year, chosen.month - 1, chosen.day);
+  const currentDate = Date.UTC(current.year, current.month - 1, current.day);
+  const startDate = chosenDate >= currentDate ? chosen : current;
+  for (let offset = 0; offset <= 7; offset++) {
+    const date = new Date(Date.UTC(startDate.year, startDate.month - 1, startDate.day + offset));
+    const year = date.getUTCFullYear();
+    const month = date.getUTCMonth() + 1;
+    const day = date.getUTCDate();
+    if ((repeatDays & repeatDayBit(year, month, day)) === 0) continue;
+    const candidate = localDateTimeToEpoch(year, month, day, chosen.hour, chosen.minute, chosen.second, timeZone);
+    if (candidate > now && candidate >= chosenAt) return candidate;
+  }
+  throw new Error("Could not calculate the first repeating reminder.");
+}
+
+async function advanceRecurringReminders(db: D1Database): Promise<void> {
+  const now = Date.now();
+  const due = await all<{ id: number; due_at: number; next_due_at: number; repeat_days: number; time_zone: string }>(
+    db,
+    "SELECT id, due_at, next_due_at, repeat_days, time_zone FROM reminders WHERE repeat_days > 0 AND next_due_at IS NOT NULL AND next_due_at <= ?",
+    now
+  );
+  for (const reminder of due) {
+    let dueAt = reminder.due_at;
+    let nextDueAt = reminder.next_due_at;
+    let advances = 0;
+    while (nextDueAt <= now && advances < 520) {
+      dueAt = nextDueAt;
+      nextDueAt = nextRepeatOccurrence(dueAt, reminder.repeat_days, reminder.time_zone);
+      advances++;
+    }
+    await run(
+      db,
+      "UPDATE reminders SET due_at = ?, next_due_at = ?, status = 'Ожидает', updated_at = ? WHERE id = ? AND next_due_at = ?",
+      dueAt, nextDueAt, now, reminder.id, reminder.next_due_at
+    );
+  }
+}
+
 async function deleteExpiredCompletedReminders(db: D1Database): Promise<void> {
   const cutoff = Date.now() - 5 * 60 * 60 * 1000;
   await run(
     db,
-    "DELETE FROM reminders WHERE status = 'Готово' AND updated_at <= ?",
+    "DELETE FROM reminders WHERE status = 'Готово' AND updated_at <= ? AND repeat_days = 0",
     cutoff
   );
 }
