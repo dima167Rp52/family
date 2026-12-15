@@ -1408,9 +1408,9 @@ class ReminderRepository(context: Context) {
         save(getAll().map { if (it.id == id) it.copy(status = status) else it })
     }
 
-    fun setOccurrence(id: Long, dueAt: Long): FamilyReminder? {
+    fun setOccurrence(id: Long, dueAt: Long, nextDueAt: Long?): FamilyReminder? {
         val updated = getAll().map {
-            if (it.id == id) it.copy(dueAt = dueAt, status = "Ожидает") else it
+            if (it.id == id) it.copy(dueAt = dueAt, nextDueAt = nextDueAt, status = "Ожидает") else it
         }
         save(updated)
         return updated.firstOrNull { it.id == id }
@@ -1445,8 +1445,8 @@ private object ReminderScheduler {
         scheduleAt(context, reminder.id, reminder.dueAt, reminder.repeatDays, reminder.timeZone)
     }
 
-    fun scheduleNext(context: Context, id: Long, afterAt: Long, repeatDays: Int, timeZone: String) {
-        if (repeatDays <= 0) return
+    fun scheduleNext(context: Context, id: Long, afterAt: Long, repeatDays: Int, timeZone: String): Long? {
+        if (repeatDays <= 0) return null
         val zone = TimeZone.getTimeZone(timeZone)
         val calendar = Calendar.getInstance(zone).apply {
             timeInMillis = afterAt
@@ -1464,10 +1464,12 @@ private object ReminderScheduler {
                 else -> 64
             }
             if ((repeatDays and bit) != 0) {
-                scheduleAt(context, id, calendar.timeInMillis, repeatDays, timeZone)
-                return
+                val nextAt = calendar.timeInMillis
+                scheduleAt(context, id, nextAt, repeatDays, timeZone)
+                return nextAt
             }
         }
+        return null
     }
 
     @SuppressLint("ScheduleExactAlarm")
@@ -1598,11 +1600,12 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         var reminder = repository.getAll().firstOrNull { it.id == id } ?: return
         if (reminder.repeatDays > 0) {
             val occurrenceAt = intent.getLongExtra("occurrence_due_at", reminder.dueAt)
-            ReminderScheduler.scheduleNext(
+            val nextAt = ReminderScheduler.scheduleNext(
                 context, reminder.id, occurrenceAt, reminder.repeatDays, reminder.timeZone
             )
-            reminder = repository.setOccurrence(id, occurrenceAt) ?: reminder.copy(
+            reminder = repository.setOccurrence(id, occurrenceAt, nextAt) ?: reminder.copy(
                 dueAt = occurrenceAt,
+                nextDueAt = nextAt,
                 status = "Ожидает"
             )
         }
@@ -1710,7 +1713,6 @@ class BootReceiver : BroadcastReceiver() {
             .getString("role", null)
         if (role != "CHILD") return
 
-        val now = System.currentTimeMillis()
         ReminderRepository(context)
             .getAll()
             .filter { it.repeatDays > 0 || it.status == "Ожидает" }
