@@ -741,7 +741,7 @@ private fun HomeScreen(
                             )
                             local.replaceAll((local.getAll().filter { it.id != created.id }) + created)
                             reminders = local.getAll()
-                            if (target.uid == currentUid) ReminderScheduler.schedule(context, created)
+                            if (session.role == "CHILD" && target.uid == currentUid) ReminderScheduler.schedule(context, created)
                             addDialog = false
                         } catch (e: Exception) {
                             error = e.localizedMessage ?: "Не удалось отправить напоминание на сервер."
