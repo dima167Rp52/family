@@ -13,6 +13,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.media.AudioAttributes
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -78,6 +80,9 @@ import android.os.IBinder
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.core.content.FileProvider
+import com.google.firebase.messaging.FirebaseMessaging
+import java.io.File
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -509,6 +514,23 @@ private fun HomeScreen(
     var inviteCode by remember { mutableStateOf(session.inviteCode) }
     var error by remember { mutableStateOf("") }
 
+    LaunchedEffect(serverUrl, token, currentUid) {
+        try {
+            val savedToken = context.getSharedPreferences("family_profile", Context.MODE_PRIVATE)
+                .getString("fcm_token", null)
+            if (!savedToken.isNullOrBlank()) {
+                FamilyServerApi.registerPushToken(serverUrl, token, savedToken)
+            }
+            FirebaseMessaging.getInstance().token.addOnSuccessListener { pushToken ->
+                scope.launch {
+                    runCatching { FamilyServerApi.registerPushToken(serverUrl, token, pushToken) }
+                }
+            }
+        } catch (_: Exception) {
+            // Firebase is optional until google-services.json is configured.
+        }
+    }
+
     LaunchedEffect(serverUrl, token, session.familyId) {
         while (true) {
             try {
@@ -519,10 +541,12 @@ private fun HomeScreen(
                 messages = remoteMessages
                 reminders = remoteReminders
                 local.replaceAll(remoteReminders)
-                remoteReminders
-                    .filter { it.assignedToUid == currentUid && it.status == "Ожидает" }
-                    .filter { it.dueAt > System.currentTimeMillis() }
-                    .forEach { ReminderScheduler.schedule(context, it) }
+                if (session.role == "CHILD") {
+                    remoteReminders
+                        .filter { it.assignedToUid == currentUid && it.status == "Ожидает" }
+                        .filter { it.dueAt > System.currentTimeMillis() }
+                        .forEach { ReminderScheduler.schedule(context, it) }
+                }
                 error = ""
             } catch (e: Exception) {
                 error = e.localizedMessage ?: "Нет связи с облачным сервером. Показываю сохранённые данные."
@@ -586,16 +610,88 @@ private fun HomeScreen(
                         }
                     }
                 )
-                1 -> FamilyChatScreen(messages, currentUid) { messageText ->
-                    scope.launch {
-                        runCatching {
-                            FamilyServerApi.sendMessage(serverUrl, token, messageText)
-                            messages = FamilyServerApi.messages(serverUrl, token)
-                        }.onFailure {
-                            error = it.localizedMessage ?: "Не удалось отправить сообщение."
+                1 -> FamilyChatScreen(
+                    messages = messages,
+                    currentUid = currentUid,
+                    onSend = { messageText ->
+                        scope.launch {
+                            runCatching {
+                                FamilyServerApi.sendMessage(serverUrl, token, messageText)
+                                messages = FamilyServerApi.messages(serverUrl, token)
+                            }.onFailure {
+                                error = it.localizedMessage ?: "Не удалось отправить сообщение."
+                            }
+                        }
+                    },
+                    onSendAttachment = { uri ->
+                        scope.launch {
+                            try {
+                                val resolver = context.contentResolver
+                                val fileName = resolver.query(
+                                    uri,
+                                    arrayOf(OpenableColumns.DISPLAY_NAME),
+                                    null,
+                                    null,
+                                    null
+                                )?.use { cursor ->
+                                    if (cursor.moveToFirst()) {
+                                        val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                        if (index >= 0) cursor.getString(index) else null
+                                    } else null
+                                } ?: "family_file"
+                                val mimeType = resolver.getType(uri) ?: "application/octet-stream"
+                                val bytes = resolver.openInputStream(uri)?.use { input ->
+                                    val output = java.io.ByteArrayOutputStream()
+                                    val buffer = ByteArray(8192)
+                                    var total = 0
+                                    while (true) {
+                                        val count = input.read(buffer)
+                                        if (count < 0) break
+                                        total += count
+                                        require(total <= 10 * 1024 * 1024) { "Максимальный размер файла — 10 МБ." }
+                                        output.write(buffer, 0, count)
+                                    }
+                                    output.toByteArray()
+                                } ?: throw IllegalStateException("Не удалось прочитать файл.")
+                                val attachment = FamilyServerApi.uploadAttachment(
+                                    serverUrl, token, fileName, mimeType, bytes
+                                )
+                                FamilyServerApi.sendMessage(
+                                    serverUrl, token, "", attachment.id
+                                )
+                                messages = FamilyServerApi.messages(serverUrl, token)
+                            } catch (e: Exception) {
+                                error = e.localizedMessage ?: "Не удалось отправить файл."
+                            }
+                        }
+                    },
+                    onOpenAttachment = { message ->
+                        scope.launch {
+                            try {
+                                val attachmentId = message.attachmentId
+                                    ?: throw IllegalStateException("Вложение не найдено.")
+                                val bytes = FamilyServerApi.downloadAttachment(serverUrl, token, attachmentId)
+                                val safeName = (message.attachmentName ?: "family_file")
+                                    .replace(Regex("[^A-Za-zА-Яа-яЁё0-9._ -]"), "_")
+                                    .take(120)
+                                val file = File(context.cacheDir, "family_${attachmentId}_${safeName}")
+                                file.writeBytes(bytes)
+                                val uri = FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    file
+                                )
+                                val mime = message.attachmentMimeType ?: "application/octet-stream"
+                                val openIntent = Intent(Intent.ACTION_VIEW)
+                                    .setDataAndType(uri, mime)
+                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                context.startActivity(Intent.createChooser(openIntent, "Открыть файл"))
+                            } catch (e: Exception) {
+                                error = e.localizedMessage ?: "Не удалось открыть файл."
+                            }
                         }
                     }
-                }
+                )
                 else -> FamilyMembersScreen(session, members, inviteCode, { inviteRole ->
                     scope.launch {
                         runCatching {
@@ -662,9 +758,17 @@ private fun HomeScreen(
 private fun FamilyChatScreen(
     messages: List<FamilyMessage>,
     currentUid: String,
-    onSend: (String) -> Unit
+    onSend: (String) -> Unit,
+    onSendAttachment: (Uri) -> Unit,
+    onOpenAttachment: (FamilyMessage) -> Unit
 ) {
     var input by remember { mutableStateOf("") }
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let(onSendAttachment)
+    }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(onSendAttachment)
+    }
     Column(Modifier.fillMaxSize().padding(14.dp)) {
         Text("Семейный чат", fontSize = 22.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
@@ -686,7 +790,15 @@ private fun FamilyChatScreen(
                     ) {
                         Column(Modifier.padding(12.dp)) {
                             Text(message.senderName, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Text(message.text)
+                            if (message.text.isNotBlank()) Text(message.text)
+                            if (!message.attachmentId.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = { onOpenAttachment(message) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("📎 ${message.attachmentName ?: "Вложение"} · ${(message.attachmentSize / 1024).coerceAtLeast(1)} КБ")
+                                }
+                            }
                             Text(
                                 SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(message.createdAt),
                                 color = Color.Gray,
@@ -695,6 +807,15 @@ private fun FamilyChatScreen(
                         }
                     }
                 }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { imagePicker.launch("image/*") }) {
+                Text("Выбрать фото")
+            }
+            OutlinedButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
+                Text("Открыть файлы")
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -889,7 +1010,7 @@ private fun ReminderCard(
                 fontWeight = FontWeight.Medium
             )
 
-            when (reminder.status) {
+            if (role == "CHILD") when (reminder.status) {
                 "Ожидает" -> Button(
                     onClick = { onStatusChange("В процессе") },
                     modifier = Modifier.fillMaxWidth()
@@ -1222,12 +1343,7 @@ private object ReminderNotifications {
             .setOngoing(true)
             .setAutoCancel(false)
             .setContentIntent(openAppPendingIntent(context))
-            .addAction(
-                0,
-                "Сделаю",
-                actionPendingIntent(context, reminder.id, "START")
-            )
-            .build()
+                .build()
     }
 
     fun showProgress(context: Context, reminder: FamilyReminder) {
@@ -1241,11 +1357,6 @@ private object ReminderNotifications {
             .setOngoing(true)
             .setAutoCancel(false)
             .setContentIntent(openAppPendingIntent(context))
-            .addAction(
-                0,
-                "Готово",
-                actionPendingIntent(context, reminder.id, "DONE")
-            )
             .build()
 
         context.getSystemService(NotificationManager::class.java)
@@ -1258,6 +1369,9 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         val id = intent.getLongExtra("reminder_id", -1L)
         if (id <= 0L) return
 
+        val role = context.getSharedPreferences("family_profile", Context.MODE_PRIVATE)
+            .getString("role", null)
+        if (role != "CHILD") return
         val reminder = ReminderRepository(context).getAll().firstOrNull { it.id == id } ?: return
         if (reminder.status != "Ожидает") return
 
@@ -1277,6 +1391,9 @@ class ReminderActionReceiver : BroadcastReceiver() {
         val id = intent.getLongExtra("reminder_id", -1L)
         if (id <= 0L) return
 
+        val role = context.getSharedPreferences("family_profile", Context.MODE_PRIVATE)
+            .getString("role", null)
+        if (role != "CHILD") return
         val repository = ReminderRepository(context)
         val reminder = repository.getAll().firstOrNull { it.id == id } ?: return
 
@@ -1356,6 +1473,9 @@ class ReminderAlarmService : android.app.Service() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        val role = context.getSharedPreferences("family_profile", Context.MODE_PRIVATE)
+            .getString("role", null)
+        if (role != "CHILD") return
 
         ReminderRepository(context)
             .getAll()
