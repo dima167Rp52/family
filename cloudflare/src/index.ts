@@ -618,11 +618,11 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
 
     let fileName = "file";
     try {
-      fileName = decodeURIComponent((request.headers.get("X-File-Name") ?? "file").replace(/\\+/g, " "));
+      fileName = decodeURIComponent((request.headers.get("X-File-Name") ?? "file").replace(/\+/g, " "));
     } catch {
       return fail(422, "Некорректное имя файла.");
     }
-    fileName = fileName.replace(/[\\/\\\\\\r\\n\\0]/g, "_").slice(0, 160) || "file";
+    fileName = fileName.replace(/[\/\\\r\n\0]/g, "_").slice(0, 160) || "file";
     const mimeType = text(request.headers.get("Content-Type")) || "application/octet-stream";
     const attachmentId = newId();
     const now = Date.now();
@@ -669,7 +669,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     }, 201);
   }
 
-  const attachmentMatch = path.match(/^\\/api\\/attachments\\/([A-Za-z0-9_-]+)$/);
+  const attachmentMatch = path.match(/^\/api\/attachments\/([A-Za-z0-9_-]+)$/);
   if (method === "GET" && attachmentMatch) {
     if (!user.family_id) return fail(409, "Сначала вступи в семью.");
     const attachment = await first<{
