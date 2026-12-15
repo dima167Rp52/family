@@ -14,6 +14,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.provider.OpenableColumns
 import android.media.AudioAttributes
 import android.media.Ringtone
@@ -25,6 +27,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -686,6 +692,10 @@ private fun HomeScreen(
                             }
                         }
                     },
+                    onLoadImage = { message ->
+                        val attachmentId = message.attachmentId ?: throw IllegalStateException("Вложение не найдено.")
+                        FamilyServerApi.downloadAttachment(serverUrl, token, attachmentId)
+                    },
                     onOpenAttachment = { message ->
                         scope.launch {
                             try {
@@ -775,6 +785,15 @@ private fun HomeScreen(
 }
 
 
+private fun decodeChatPreview(bytes: ByteArray): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (bounds.outWidth / sample > 1600 || bounds.outHeight / sample > 1600) sample *= 2
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+}
+
 @Composable
 private fun FamilyChatScreen(
     messages: List<FamilyMessage>,
@@ -783,12 +802,14 @@ private fun FamilyChatScreen(
     onEditMessage: (FamilyMessage, String) -> Unit,
     onDeleteMessage: (FamilyMessage) -> Unit,
     onSendAttachment: (Uri) -> Unit,
+    onLoadImage: suspend (FamilyMessage) -> ByteArray,
     onOpenAttachment: (FamilyMessage) -> Unit
 ) {
     var input by remember { mutableStateOf("") }
     var editingMessage by remember { mutableStateOf<FamilyMessage?>(null) }
     var editText by remember { mutableStateOf("") }
     var deletingMessage by remember { mutableStateOf<FamilyMessage?>(null) }
+    var openedImage by remember { mutableStateOf<Bitmap?>(null) }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let(onSendAttachment)
     }
@@ -818,11 +839,35 @@ private fun FamilyChatScreen(
                             Text(message.senderName, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                             if (message.text.isNotBlank()) Text(message.text)
                             if (!message.attachmentId.isNullOrBlank()) {
-                                OutlinedButton(
-                                    onClick = { onOpenAttachment(message) },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text("📎 ${message.attachmentName ?: "Вложение"} · ${(message.attachmentSize / 1024).coerceAtLeast(1)} КБ")
+                                if (message.attachmentMimeType?.startsWith("image/") == true) {
+                                    var imageBitmap by remember(message.attachmentId) { mutableStateOf<Bitmap?>(null) }
+                                    var imageLoading by remember(message.attachmentId) { mutableStateOf(true) }
+                                    var imageFailed by remember(message.attachmentId) { mutableStateOf(false) }
+                                    LaunchedEffect(message.attachmentId) {
+                                        try {
+                                            imageBitmap = decodeChatPreview(onLoadImage(message))
+                                            imageFailed = imageBitmap == null
+                                        } catch (_: Exception) { imageFailed = true }
+                                        finally { imageLoading = false }
+                                    }
+                                    if (imageBitmap != null) {
+                                        Image(
+                                            bitmap = imageBitmap!!.asImageBitmap(),
+                                            contentDescription = message.attachmentName ?: "Фотография",
+                                            modifier = Modifier.fillMaxWidth().height(230.dp).clickable { openedImage = imageBitmap },
+                                            contentScale = ContentScale.Crop
+                                        )
+                                        TextButton(onClick = { onOpenAttachment(message) }) {
+                                            Text("Открыть оригинал · ${(message.attachmentSize / 1024).coerceAtLeast(1)} КБ")
+                                        }
+                                    } else {
+                                        Text(if (imageLoading) "Загружаем фотографию…" else "Не удалось показать фото", color = Color.Gray)
+                                        if (!imageLoading) OutlinedButton(onClick = { onOpenAttachment(message) }) { Text("Открыть фото") }
+                                    }
+                                } else {
+                                    OutlinedButton(onClick = { onOpenAttachment(message) }, modifier = Modifier.fillMaxWidth()) {
+                                        Text("📎 ${message.attachmentName ?: "Вложение"} · ${(message.attachmentSize / 1024).coerceAtLeast(1)} КБ")
+                                    }
                                 }
                             }
                             Text(
@@ -912,18 +957,19 @@ private fun FamilyChatScreen(
                 title = { Text("Удалить сообщение?") },
                 text = { Text("Сообщение будет удалено у всех участников семьи.") },
                 confirmButton = {
-                    TextButton(
-                        onClick = {
-                            onDeleteMessage(message)
-                            deletingMessage = null
-                        }
-                    ) { Text("Удалить") }
+                    TextButton(onClick = { onDeleteMessage(message); deletingMessage = null }) { Text("Удалить") }
                 },
-                dismissButton = {
-                    TextButton(onClick = { deletingMessage = null }) { Text("Отмена") }
-                }
+                dismissButton = { TextButton(onClick = { deletingMessage = null }) { Text("Отмена") } }
             )
         }
+    }
+    openedImage?.let { bitmap ->
+        AlertDialog(
+            onDismissRequest = { openedImage = null },
+            title = { Text("Фотография") },
+            text = { Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Фотография", modifier = Modifier.fillMaxWidth().height(420.dp), contentScale = ContentScale.Fit) },
+            confirmButton = { TextButton(onClick = { openedImage = null }) { Text("Закрыть") } }
+        )
     }
 }
 
