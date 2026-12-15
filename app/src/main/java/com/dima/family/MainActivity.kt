@@ -1452,7 +1452,8 @@ private object ReminderScheduler {
             timeInMillis = afterAt
             set(Calendar.MILLISECOND, 0)
         }
-        repeat(7) {
+        val now = System.currentTimeMillis()
+        repeat(370) {
             calendar.add(Calendar.DAY_OF_MONTH, 1)
             val bit = when (calendar.get(Calendar.DAY_OF_WEEK)) {
                 Calendar.MONDAY -> 1
@@ -1463,8 +1464,8 @@ private object ReminderScheduler {
                 Calendar.SATURDAY -> 32
                 else -> 64
             }
-            if ((repeatDays and bit) != 0) {
-                val nextAt = calendar.timeInMillis
+            val nextAt = calendar.timeInMillis
+            if ((repeatDays and bit) != 0 && nextAt > now) {
                 scheduleAt(context, id, nextAt, repeatDays, timeZone)
                 return nextAt
             }
