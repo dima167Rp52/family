@@ -99,6 +99,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private const val DEFAULT_FAMILY_SERVER_URL = "https://family-api.dimafamily.workers.dev"
+
 private val familyColors = lightColorScheme(
     primary = Color(0xFF355C7D),
     secondary = Color(0xFF5B8E7D),
@@ -112,7 +114,7 @@ private fun FamilyApp() {
     val prefs = remember { context.getSharedPreferences("family_profile", Context.MODE_PRIVATE) }
 
     var role by remember { mutableStateOf(prefs.getString("role", null)) }
-    var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "") ?: "") }
+    var serverUrl by remember { mutableStateOf((prefs.getString("server_url", null)?.takeIf { it.isNotBlank() }) ?: DEFAULT_FAMILY_SERVER_URL) }
     var token by remember { mutableStateOf(prefs.getString("session_token", "") ?: "") }
     var account by remember { mutableStateOf<FamilyAccount?>(null) }
     var family by remember { mutableStateOf<FamilySession?>(null) }
