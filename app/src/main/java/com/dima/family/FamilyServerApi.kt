@@ -257,7 +257,10 @@ object FamilyServerApi {
             dueAt = value.getLong("due_at"),
             assignedTo = value.optString("assigned_to_name"),
             status = value.optString("status", "Ожидает"),
-            assignedToUid = value.optString("assigned_to_uid")
+            assignedToUid = value.optString("assigned_to_uid"),
+            repeatDays = value.optInt("repeat_days", 0),
+            timeZone = value.optString("time_zone", "UTC"),
+            nextDueAt = value.optLong("next_due_at").takeIf { it > 0L }
         )
     }
 
@@ -273,12 +276,16 @@ object FamilyServerApi {
         token: String,
         title: String,
         dueAt: Long,
-        assignedToUid: String
+        assignedToUid: String,
+        repeatDays: Int = 0,
+        timeZone: String = "UTC"
     ): FamilyReminder {
         val body = JSONObject()
             .put("title", title)
             .put("due_at", dueAt)
             .put("assigned_to_uid", assignedToUid)
+            .put("repeat_days", repeatDays)
+            .put("time_zone", timeZone)
         return parseReminder(
             JSONObject(request(serverUrl, "/api/reminders", "POST", token, body))
         )
