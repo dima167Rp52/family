@@ -622,7 +622,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     } catch {
       return fail(422, "Некорректное имя файла.");
     }
-    fileName = fileName.replace(/[\\/\\r\\n\\0]/g, "_").slice(0, 160) || "file";
+    fileName = fileName.replace(/[\/\\\r\n\0]/g, "_").slice(0, 160) || "file";
     const mimeType = text(request.headers.get("Content-Type")) || "application/octet-stream";
     const attachmentId = newId();
     const objectKey = user.family_id + "/" + attachmentId;
@@ -654,7 +654,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     }, 201);
   }
 
-  const attachmentMatch = path.match(/^\\/api\\/attachments\\/([A-Za-z0-9_-]+)$/);
+  const attachmentMatch = path.match(/^\/api\/attachments\/([A-Za-z0-9_-]+)$/);
   if (method === "GET" && attachmentMatch) {
     if (!env.UPLOADS) return fail(503, "Хранилище файлов ещё не подключено.");
     if (!user.family_id) return fail(409, "Сначала вступи в семью.");
@@ -845,13 +845,11 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
        WHERE m.id = ?`,
       inserted.id
     );
-    if (user.role === "CHILD") {
-      await pushToParents(
-        DB, env, user.family_id, user.id,
-        "Family · Новое сообщение от " + user.display_name,
-        messageText || ("Отправлен файл: " + attachmentName)
-      );
-    }
+    await pushToParents(
+      DB, env, user.family_id, user.id,
+      "Family · Новое сообщение от " + user.display_name,
+      messageText || ("Отправлен файл: " + attachmentName)
+    );
     return json(message, 201);
   }
 
