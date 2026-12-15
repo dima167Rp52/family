@@ -807,11 +807,12 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   if (path === "/api/reminders" && method === "GET") {
     if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
     if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    await advanceRecurringReminders(DB);
     await deleteExpiredCompletedReminders(DB);
     const reminders = await all(
       DB,
       `SELECT id, title, due_at, assigned_to_uid, assigned_to_name,
-              created_by_uid, created_by_name, status
+              created_by_uid, created_by_name, status, repeat_days, time_zone, next_due_at
        FROM reminders WHERE family_id = ? ORDER BY due_at ASC, id ASC`,
       user.family_id
     );
@@ -823,10 +824,25 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     if (!body) return fail(400, "Некорректные данные.");
     if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
     const title = text(body.title);
-    const dueAt = Number(body.due_at);
+    const requestedDueAt = Number(body.due_at);
     const assignedToUid = text(body.assigned_to_uid);
-    if (!title || title.length > 100 || !Number.isSafeInteger(dueAt) || dueAt <= 0 || !assignedToUid) {
-      return fail(422, "Проверь название, время и участника напоминания.");
+    const repeatDays = Number(body.repeat_days ?? 0);
+    const timeZone = text(body.time_zone) || "UTC";
+    if (!title || title.length > 100 || !Number.isSafeInteger(requestedDueAt) || requestedDueAt <= 0 ||
+        !assignedToUid || !Number.isInteger(repeatDays) || repeatDays < 0 || repeatDays > 127) {
+      return fail(422, "Проверь название, время, участника и дни повтора.");
+    }
+    let dueAt = requestedDueAt;
+    let nextDueAt: number | null = null;
+    if (repeatDays > 0) {
+      if (timeZone.length > 100) return fail(422, "Некорректный часовой пояс.");
+      try {
+        new Intl.DateTimeFormat("en-US", { timeZone }).format(new Date());
+        dueAt = firstRepeatOccurrence(requestedDueAt, repeatDays, timeZone, Date.now());
+        nextDueAt = nextRepeatOccurrence(dueAt, repeatDays, timeZone);
+      } catch {
+        return fail(422, "Не удалось рассчитать повтор. Проверь выбранные дни и часовой пояс.");
+      }
     }
     if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
     const target = await first<{ id: string; display_name: string }>(
@@ -846,8 +862,9 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
       DB,
       `INSERT INTO reminders
        (family_id, title, due_at, assigned_to_uid, assigned_to_name,
-        created_by_uid, created_by_name, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'Ожидает', ?, ?)
+        created_by_uid, created_by_name, status, created_at, updated_at,
+        repeat_days, time_zone, next_due_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'Ожидает', ?, ?, ?, ?, ?)
        RETURNING id`,
       user.family_id,
       title,
@@ -857,13 +874,16 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
       user.id,
       user.display_name,
       now,
-      now
+      now,
+      repeatDays,
+      timeZone,
+      nextDueAt
     );
     if (!inserted) return fail(500, "Не удалось создать напоминание.");
     const reminder = await first(
       DB,
       `SELECT id, title, due_at, assigned_to_uid, assigned_to_name,
-              created_by_uid, created_by_name, status
+              created_by_uid, created_by_name, status, repeat_days, time_zone, next_due_at
        FROM reminders WHERE id = ?`,
       inserted.id
     );
@@ -1064,6 +1084,7 @@ export default {
     }
   },
   async scheduled(_controller: unknown, env: Env): Promise<void> {
+    await advanceRecurringReminders(env.DB);
     await deleteExpiredCompletedReminders(env.DB);
   }
 };
