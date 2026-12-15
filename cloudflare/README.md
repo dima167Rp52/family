@@ -58,6 +58,47 @@ Wrangler покажет HTTPS-адрес примерно такого вида:
 
 На экране Family укажи HTTPS-адрес Worker без `/health`. Создай отдельный логин и пароль Family.
 
+## Фото, файлы и push-уведомления
+
+Новые функции используют Cloudflare R2 для вложений и Firebase Cloud Messaging (FCM) для уведомлений родителям, даже когда приложение закрыто.
+
+### Хранилище вложений
+
+Перед новой публикацией Worker один раз создай R2 bucket:
+
+`npx wrangler@latest r2 bucket create family-uploads`
+
+В `wrangler.toml` уже добавлена привязка `UPLOADS`. Затем применяй миграции и публикуй Worker:
+
+`npx wrangler@latest d1 migrations apply family-db --remote`
+
+`npx wrangler@latest deploy`
+
+Вложения отправляются через авторизованный API и скачиваются только участниками той же семьи. Лимит одного вложения — 10 МБ.
+
+### Push-уведомления родителю
+
+1. В Firebase Console создай проект и добавь Android-приложение с package name `com.dima.family`.
+2. Скачай `google-services.json` и сохрани его локально в `app/google-services.json`.
+3. Для сборки через GitHub Actions добавь секрет репозитория `GOOGLE_SERVICES_JSON_BASE64`. В PowerShell из корня проекта выполни:
+
+   `[Convert]::ToBase64String([IO.File]::ReadAllBytes("app\google-services.json")) | Set-Clipboard`
+
+   В GitHub открой Settings → Secrets and variables → Actions → New repository secret. Имя: `GOOGLE_SERVICES_JSON_BASE64`, значение — скопированная строка. Сам файл не нужно публиковать в репозитории.
+4. В Firebase Console → Project settings → Service accounts создай приватный ключ сервисного аккаунта. Не отправляй этот JSON в чат и не добавляй его в GitHub.
+5. В папке `cloudflare` выполни:
+
+   `npx wrangler@latest secret put FCM_SERVICE_ACCOUNT_JSON`
+
+   Вставь в терминал содержимое JSON-файла сервисного аккаунта. Секрет сохранится в Cloudflare.
+6. Опубликуй Worker ещё раз:
+
+   `npx wrangler@latest deploy`
+
+После этого установи свежий APK на телефоны родителя и ребёнка. При первом запуске разреши уведомления Android. Push отправляется родителю при новом сообщении в семейном чате и когда ребёнок нажимает «Сделаю».
+
+Без Firebase-конфигурации сборка APK всё равно проходит, но удалённые push-уведомления не включаются. Уведомления о времени напоминания на телефоне ребёнка работают отдельно, через Android AlarmManager.
+
 ## API
 
 - `POST /api/auth/register`
