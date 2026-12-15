@@ -137,7 +137,7 @@ async function pushToParents(
 function corsHeaders(): HeadersInit {
   return {
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Authorization, Content-Type",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff"
@@ -338,6 +338,15 @@ async function createInvite(
     }
   }
   throw new Error("Could not create invite code");
+}
+
+async function deleteExpiredCompletedReminders(db: D1Database): Promise<void> {
+  const cutoff = Date.now() - 5 * 60 * 60 * 1000;
+  await run(
+    db,
+    "DELETE FROM reminders WHERE status = 'Готово' AND updated_at <= ?",
+    cutoff
+  );
 }
 
 async function handleApi(request: Request, env: Env): Promise<Response> {
@@ -712,6 +721,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   if (path === "/api/reminders" && method === "GET") {
     if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
     if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    await deleteExpiredCompletedReminders(DB);
     const reminders = await all(
       DB,
       `SELECT id, title, due_at, assigned_to_uid, assigned_to_name,
@@ -821,7 +831,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     const afterId = Math.max(0, Number(url.searchParams.get("after_id") ?? "0") || 0);
     const rows = await all(
       DB,
-      `SELECT m.id, m.sender_uid, m.sender_name, m.text, m.created_at,
+      `SELECT m.id, m.sender_uid, m.sender_name, m.text, m.created_at, m.edited_at,
               a.id AS attachment_id, a.file_name AS attachment_name,
               a.mime_type AS attachment_mime_type, a.size AS attachment_size
        FROM messages m LEFT JOIN attachments a ON a.id = m.attachment_id
@@ -831,6 +841,75 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
       afterId
     );
     return json(rows.reverse());
+  }
+
+  const messageMatch = path.match(/^\/api\/messages\/(\d+)$/);
+  if (method === "PATCH" && messageMatch) {
+    const body = await readBody(request);
+    if (!body) return fail(400, "Некорректные данные.");
+    if (!user.family_id) return fail(409, "Сначала вступи в семью.");
+    if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    const messageId = Number(messageMatch[1]);
+    const messageText = text(body.text);
+    if (!messageText || messageText.length > 1000) {
+      return fail(422, "Сообщение должно содержать от 1 до 1000 символов.");
+    }
+    const message = await first<{ sender_uid: string; attachment_id: string | null }>(
+      DB,
+      "SELECT sender_uid, attachment_id FROM messages WHERE id = ? AND family_id = ?",
+      messageId,
+      user.family_id
+    );
+    if (!message) return fail(404, "Сообщение не найдено.");
+    if (message.sender_uid !== user.id) return fail(403, "Изменять можно только свои сообщения.");
+    if (message.attachment_id) return fail(400, "Сообщение с вложением нельзя редактировать.");
+    await run(
+      DB,
+      "UPDATE messages SET text = ?, edited_at = ? WHERE id = ? AND family_id = ? AND sender_uid = ?",
+      messageText,
+      Date.now(),
+      messageId,
+      user.family_id,
+      user.id
+    );
+    return json({ ok: true });
+  }
+
+  if (method === "DELETE" && messageMatch) {
+    if (!user.family_id) return fail(409, "Сначала вступи в семью.");
+    if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    const messageId = Number(messageMatch[1]);
+    const message = await first<{ sender_uid: string; attachment_id: string | null }>(
+      DB,
+      "SELECT sender_uid, attachment_id FROM messages WHERE id = ? AND family_id = ?",
+      messageId,
+      user.family_id
+    );
+    if (!message) return fail(404, "Сообщение не найдено.");
+    if (message.sender_uid !== user.id) return fail(403, "Удалять можно только свои сообщения.");
+    await run(
+      DB,
+      "DELETE FROM messages WHERE id = ? AND family_id = ? AND sender_uid = ?",
+      messageId,
+      user.family_id,
+      user.id
+    );
+    if (message.attachment_id) {
+      const stillUsed = await first<{ id: number }>(
+        DB,
+        "SELECT id FROM messages WHERE attachment_id = ? LIMIT 1",
+        message.attachment_id
+      );
+      if (!stillUsed) {
+        await run(
+          DB,
+          "DELETE FROM attachments WHERE id = ? AND family_id = ?",
+          message.attachment_id,
+          user.family_id
+        );
+      }
+    }
+    return json({ ok: true });
   }
 
   if (path === "/api/messages" && method === "POST") {
@@ -868,7 +947,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     if (!inserted) return fail(500, "Не удалось отправить сообщение.");
     const message = await first(
       DB,
-      `SELECT m.id, m.sender_uid, m.sender_name, m.text, m.created_at,
+      `SELECT m.id, m.sender_uid, m.sender_name, m.text, m.created_at, m.edited_at,
               a.id AS attachment_id, a.file_name AS attachment_name,
               a.mime_type AS attachment_mime_type, a.size AS attachment_size
        FROM messages m LEFT JOIN attachments a ON a.id = m.attachment_id
@@ -897,5 +976,8 @@ export default {
       console.error("Family Worker error:", error);
       return fail(500, "Внутренняя ошибка сервера. Попробуй позже.");
     }
+  },
+  async scheduled(_controller: unknown, env: Env): Promise<void> {
+    await deleteExpiredCompletedReminders(env.DB);
   }
 };
