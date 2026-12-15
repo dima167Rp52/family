@@ -547,6 +547,13 @@ private fun HomeScreen(
                 val remoteMessages = FamilyServerApi.messages(serverUrl, token)
                 members = familyInfo.members
                 messages = remoteMessages
+                val oldReminderIds = local.getAll().map { it.id }.toSet()
+                val remoteReminderIds = remoteReminders.map { it.id }.toSet()
+                (oldReminderIds - remoteReminderIds).forEach { removedId ->
+                    ReminderScheduler.cancel(context, removedId)
+                    context.getSystemService(NotificationManager::class.java)
+                        .cancel(ReminderNotifications.notificationId(removedId))
+                }
                 reminders = remoteReminders
                 local.replaceAll(remoteReminders)
                 if (session.role == "CHILD") {
@@ -589,6 +596,22 @@ private fun HomeScreen(
                     role = session.role,
                     currentUid = currentUid,
                     onAdd = { addDialog = true },
+                    onDelete = { reminder ->
+                        scope.launch {
+                            try {
+                                FamilyServerApi.deleteReminder(serverUrl, token, reminder.id)
+                                local.remove(reminder.id)
+                                reminders = local.getAll()
+                                ReminderScheduler.cancel(context, reminder.id)
+                                context.getSystemService(NotificationManager::class.java)
+                                    .cancel(ReminderNotifications.notificationId(reminder.id))
+                                ReminderAlarmService.stopSound()
+                                context.stopService(Intent(context, ReminderAlarmService::class.java))
+                            } catch (e: Exception) {
+                                error = e.localizedMessage ?: "Не удалось удалить напоминание."
+                            }
+                        }
+                    },
                     onStatusChange = { reminder, status ->
                         local.setStatus(reminder.id, status)
                         reminders = local.getAll()
@@ -1042,6 +1065,7 @@ private fun ReminderListScreen(
     currentUid: String,
     onAdd: () -> Unit,
     onStatusChange: (FamilyReminder, String) -> Unit,
+    onDelete: (FamilyReminder) -> Unit,
     onOpenAlarmSettings: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1111,7 +1135,8 @@ private fun ReminderListScreen(
                         reminder = reminder,
                         role = role,
                         currentUid = currentUid,
-                        onStatusChange = { status -> onStatusChange(reminder, status) }
+                        onStatusChange = { status -> onStatusChange(reminder, status) },
+                        onDelete = { onDelete(reminder) }
                     )
                 }
             }
@@ -1124,8 +1149,10 @@ private fun ReminderCard(
     reminder: FamilyReminder,
     role: String,
     currentUid: String,
-    onStatusChange: (String) -> Unit
+    onStatusChange: (String) -> Unit,
+    onDelete: () -> Unit
 ) {
+    var showDeleteConfirmation by remember(reminder.id) { mutableStateOf(false) }
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -1169,7 +1196,33 @@ private fun ReminderCard(
 
                 else -> Text("Напоминание выполнено")
             }
+
+            if (role == "PARENT" || reminder.assignedToUid == currentUid) {
+                TextButton(
+                    onClick = { showDeleteConfirmation = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Удалить напоминание", color = MaterialTheme.colorScheme.error)
+                }
+            }
         }
+    }
+
+    if (showDeleteConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirmation = false },
+            title = { Text("Удалить напоминание?") },
+            text = { Text("Оно исчезнет у всех участников семьи. Это действие нельзя отменить.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteConfirmation = false
+                    onDelete()
+                }) { Text("Удалить", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirmation = false }) { Text("Отмена") }
+            }
+        )
     }
 }
 
@@ -1408,6 +1461,10 @@ class ReminderRepository(context: Context) {
         save(getAll().map { if (it.id == id) it.copy(status = status) else it })
     }
 
+    fun remove(id: Long) {
+        save(getAll().filterNot { it.id == id })
+    }
+
     fun setOccurrence(id: Long, dueAt: Long, nextDueAt: Long?): FamilyReminder? {
         val updated = getAll().map {
             if (it.id == id) it.copy(dueAt = dueAt, nextDueAt = nextDueAt, status = "Ожидает") else it
@@ -1441,6 +1498,21 @@ class ReminderRepository(context: Context) {
 }
 
 private object ReminderScheduler {
+    fun cancel(context: Context, id: Long) {
+        val alarmManager = context.getSystemService(AlarmManager::class.java)
+        val intent = Intent(context, ReminderAlarmReceiver::class.java)
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            ReminderNotifications.notificationId(id),
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (pendingIntent != null) {
+            alarmManager.cancel(pendingIntent)
+            pendingIntent.cancel()
+        }
+    }
+
     fun schedule(context: Context, reminder: FamilyReminder) {
         scheduleAt(context, reminder.id, reminder.dueAt, reminder.repeatDays, reminder.timeZone)
     }
