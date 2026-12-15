@@ -47,7 +47,18 @@ data class FamilyMessage(
     val senderUid: String,
     val senderName: String,
     val text: String,
-    val createdAt: Date
+    val createdAt: Date,
+    val attachmentId: String? = null,
+    val attachmentName: String? = null,
+    val attachmentMimeType: String? = null,
+    val attachmentSize: Long = 0L
+)
+
+data class FamilyAttachment(
+    val id: String,
+    val name: String,
+    val mimeType: String,
+    val size: Long
 )
 
 object FamilyServerApi {
@@ -291,18 +302,110 @@ object FamilyServerApi {
                 senderUid = value.optString("sender_uid"),
                 senderName = value.optString("sender_name"),
                 text = value.optString("text"),
-                createdAt = Date(value.optLong("created_at"))
+                createdAt = Date(value.optLong("created_at")),
+                attachmentId = value.optString("attachment_id").takeIf { it.isNotBlank() && it != "null" },
+                attachmentName = value.optString("attachment_name").takeIf { it.isNotBlank() && it != "null" },
+                attachmentMimeType = value.optString("attachment_mime_type").takeIf { it.isNotBlank() && it != "null" },
+                attachmentSize = value.optLong("attachment_size")
             )
         }
     }
 
-    suspend fun sendMessage(serverUrl: String, token: String, text: String) {
+    suspend fun sendMessage(
+        serverUrl: String,
+        token: String,
+        text: String,
+        attachmentId: String? = null
+    ) {
+        val body = JSONObject().put("text", text)
+        if (!attachmentId.isNullOrBlank()) body.put("attachment_id", attachmentId)
+        request(serverUrl, "/api/messages", "POST", token, body)
+    }
+
+    suspend fun registerPushToken(serverUrl: String, token: String, pushToken: String) {
         request(
             serverUrl,
-            "/api/messages",
+            "/api/push/register",
             "POST",
             token,
-            JSONObject().put("text", text)
+            JSONObject().put("token", pushToken)
         )
     }
+
+    suspend fun uploadAttachment(
+        serverUrl: String,
+        token: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray
+    ): FamilyAttachment = withContext(Dispatchers.IO) {
+        require(bytes.isNotEmpty()) { "Файл пустой." }
+        require(bytes.size <= 10 * 1024 * 1024) { "Максимальный размер файла — 10 МБ." }
+        val encodedName = java.net.URLEncoder.encode(fileName, "UTF-8")
+        val connection = (URL(baseUrl(serverUrl) + "/api/attachments").openConnection() as HttpURLConnection)
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 20000
+            connection.readTimeout = 30000
+            connection.doOutput = true
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            connection.setRequestProperty("Content-Type", mimeType.ifBlank { "application/octet-stream" })
+            connection.setRequestProperty("X-File-Name", encodedName)
+            connection.setRequestProperty("Accept", "application/json")
+            connection.setFixedLengthStreamingMode(bytes.size)
+            connection.outputStream.use { it.write(bytes) }
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val response = stream?.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }.orEmpty()
+            if (code !in 200..299) {
+                val detail = runCatching { JSONObject(response).optString("detail") }
+                    .getOrDefault("").ifBlank { "Ошибка загрузки файла ($code)." }
+                throw IllegalStateException(detail)
+            }
+            val value = JSONObject(response)
+            FamilyAttachment(
+                id = value.getString("id"),
+                name = value.getString("file_name"),
+                mimeType = value.optString("mime_type", mimeType),
+                size = value.optLong("size", bytes.size.toLong())
+            )
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    suspend fun downloadAttachment(serverUrl: String, token: String, attachmentId: String): ByteArray =
+        withContext(Dispatchers.IO) {
+            val connection = (URL(baseUrl(serverUrl) + "/api/attachments/" + attachmentId).openConnection() as HttpURLConnection)
+            try {
+                connection.requestMethod = "GET"
+                connection.connectTimeout = 15000
+                connection.readTimeout = 30000
+                connection.setRequestProperty("Authorization", "Bearer $token")
+                val code = connection.responseCode
+                if (code !in 200..299) {
+                    val body = connection.errorStream?.use {
+                        BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText()
+                    }.orEmpty()
+                    val detail = runCatching { JSONObject(body).optString("detail") }
+                        .getOrDefault("").ifBlank { "Не удалось скачать файл ($code)." }
+                    throw IllegalStateException(detail)
+                }
+                connection.inputStream.use { input ->
+                    val output = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        require(total <= 10 * 1024 * 1024) { "Файл превышает лимит 10 МБ." }
+                        output.write(buffer, 0, count)
+                    }
+                    output.toByteArray()
+                }
+            } finally {
+                connection.disconnect()
+            }
+        }
 }
