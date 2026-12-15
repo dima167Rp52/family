@@ -1173,18 +1173,32 @@ private fun ReminderCard(
     }
 }
 
+private val reminderWeekDays = listOf(
+    "Пн" to 1,
+    "Вт" to 2,
+    "Ср" to 4,
+    "Чт" to 8,
+    "Пт" to 16,
+    "Сб" to 32,
+    "Вс" to 64
+)
+
+private fun repeatDaysLabel(mask: Int): String =
+    reminderWeekDays.filter { (mask and it.second) != 0 }.joinToString(", ") { it.first }
+
 @Composable
 private fun ReminderDialog(
     role: String,
     displayName: String,
     members: List<FamilyMember>,
     onDismiss: () -> Unit,
-    onSave: (String, Long, String) -> Unit
+    onSave: (String, Long, String, Int, String) -> Unit
 ) {
     val context = LocalContext.current
     var title by remember { mutableStateOf("") }
     var assignedTo by remember { mutableStateOf(if (role == "PARENT") "" else displayName) }
     var dueAt by remember { mutableLongStateOf(System.currentTimeMillis() + 60 * 60 * 1000L) }
+    var repeatDays by remember { mutableStateOf(0) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1209,6 +1223,31 @@ private fun ReminderDialog(
                 } else {
                     Text("Напоминание будет для тебя: $displayName")
                 }
+
+                Text("Повторять по дням недели")
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    reminderWeekDays.take(4).forEach { (label, bit) ->
+                        FilterChip(
+                            selected = (repeatDays and bit) != 0,
+                            onClick = { repeatDays = repeatDays xor bit },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    reminderWeekDays.drop(4).forEach { (label, bit) ->
+                        FilterChip(
+                            selected = (repeatDays and bit) != 0,
+                            onClick = { repeatDays = repeatDays xor bit },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+                Text(
+                    if (repeatDays == 0) "Не повторять" else "Каждую неделю: ${repeatDaysLabel(repeatDays)}",
+                    fontSize = 13.sp,
+                    color = Color.Gray
+                )
 
                 OutlinedButton(
                     onClick = {
@@ -1251,7 +1290,7 @@ private fun ReminderDialog(
                 onClick = {
                     val finalAssignee = if (role == "PARENT") assignedTo.trim() else displayName
                     if (title.trim().isNotEmpty() && finalAssignee.isNotEmpty()) {
-                        onSave(title.trim(), dueAt, finalAssignee)
+                        onSave(title.trim(), dueAt, finalAssignee, repeatDays, TimeZone.getDefault().id)
                     }
                 },
                 enabled = title.trim().isNotEmpty() &&
