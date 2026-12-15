@@ -624,6 +624,26 @@ private fun HomeScreen(
                             }
                         }
                     },
+                    onEditMessage = { message, newText ->
+                        scope.launch {
+                            runCatching {
+                                FamilyServerApi.editMessage(serverUrl, token, message.id, newText)
+                                messages = FamilyServerApi.messages(serverUrl, token)
+                            }.onFailure {
+                                error = it.localizedMessage ?: "Не удалось изменить сообщение."
+                            }
+                        }
+                    },
+                    onDeleteMessage = { message ->
+                        scope.launch {
+                            runCatching {
+                                FamilyServerApi.deleteMessage(serverUrl, token, message.id)
+                                messages = FamilyServerApi.messages(serverUrl, token)
+                            }.onFailure {
+                                error = it.localizedMessage ?: "Не удалось удалить сообщение."
+                            }
+                        }
+                    },
                     onSendAttachment = { uri ->
                         scope.launch {
                             try {
@@ -760,10 +780,15 @@ private fun FamilyChatScreen(
     messages: List<FamilyMessage>,
     currentUid: String,
     onSend: (String) -> Unit,
+    onEditMessage: (FamilyMessage, String) -> Unit,
+    onDeleteMessage: (FamilyMessage) -> Unit,
     onSendAttachment: (Uri) -> Unit,
     onOpenAttachment: (FamilyMessage) -> Unit
 ) {
     var input by remember { mutableStateOf("") }
+    var editingMessage by remember { mutableStateOf<FamilyMessage?>(null) }
+    var editText by remember { mutableStateOf("") }
+    var deletingMessage by remember { mutableStateOf<FamilyMessage?>(null) }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let(onSendAttachment)
     }
@@ -801,10 +826,26 @@ private fun FamilyChatScreen(
                                 }
                             }
                             Text(
-                                SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(message.createdAt),
+                                SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(message.createdAt) +
+                                    if (message.editedAt != null) " · изменено" else "",
                                 color = Color.Gray,
                                 fontSize = 11.sp
                             )
+                            if (message.senderUid == currentUid) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (message.attachmentId.isNullOrBlank() && message.text.isNotBlank()) {
+                                        TextButton(onClick = {
+                                            editingMessage = message
+                                            editText = message.text
+                                        }) {
+                                            Text("Изменить")
+                                        }
+                                    }
+                                    TextButton(onClick = { deletingMessage = message }) {
+                                        Text("Удалить")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -837,6 +878,51 @@ private fun FamilyChatScreen(
                 },
                 enabled = input.isNotBlank()
             ) { Text("Отправить") }
+        }
+        editingMessage?.let { message ->
+            AlertDialog(
+                onDismissRequest = { editingMessage = null },
+                title = { Text("Изменить сообщение") },
+                text = {
+                    OutlinedTextField(
+                        value = editText,
+                        onValueChange = { editText = it.take(1000) },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Текст сообщения") }
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val updatedText = editText.trim()
+                            if (updatedText.isNotEmpty()) onEditMessage(message, updatedText)
+                            editingMessage = null
+                        },
+                        enabled = editText.trim().isNotEmpty()
+                    ) { Text("Сохранить") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { editingMessage = null }) { Text("Отмена") }
+                }
+            )
+        }
+        deletingMessage?.let { message ->
+            AlertDialog(
+                onDismissRequest = { deletingMessage = null },
+                title = { Text("Удалить сообщение?") },
+                text = { Text("Сообщение будет удалено у всех участников семьи.") },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            onDeleteMessage(message)
+                            deletingMessage = null
+                        }
+                    ) { Text("Удалить") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deletingMessage = null }) { Text("Отмена") }
+                }
+            )
         }
     }
 }
