@@ -426,15 +426,6 @@ async function advanceRecurringReminders(db: D1Database): Promise<void> {
   }
 }
 
-async function deleteExpiredCompletedReminders(db: D1Database): Promise<void> {
-  const cutoff = Date.now() - 5 * 60 * 60 * 1000;
-  await run(
-    db,
-    "DELETE FROM reminders WHERE status = 'Готово' AND updated_at <= ? AND repeat_days = 0",
-    cutoff
-  );
-}
-
 async function handleApi(request: Request, env: Env): Promise<Response> {
   const { DB } = env;
   const url = new URL(request.url);
@@ -808,7 +799,6 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
     if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
     await advanceRecurringReminders(DB);
-    await deleteExpiredCompletedReminders(DB);
     const reminders = await all(
       DB,
       `SELECT id, title, due_at, assigned_to_uid, assigned_to_name,
@@ -891,6 +881,24 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   }
 
   const reminderMatch = path.match(/^\/api\/reminders\/(\d+)$/);
+  if (method === "DELETE" && reminderMatch) {
+    if (!user.family_id) return fail(409, "Сначала вступи в семью.");
+    if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    const reminderId = Number(reminderMatch[1]);
+    const reminder = await first<{ assigned_to_uid: string }>(
+      DB,
+      "SELECT assigned_to_uid FROM reminders WHERE id = ? AND family_id = ?",
+      reminderId,
+      user.family_id
+    );
+    if (!reminder) return fail(404, "Напоминание не найдено.");
+    if (user.role !== "PARENT" && reminder.assigned_to_uid !== user.id) {
+      return fail(403, "Удалить это напоминание может родитель или назначенный участник.");
+    }
+    await run(DB, "DELETE FROM reminders WHERE id = ? AND family_id = ?", reminderId, user.family_id);
+    return json({ ok: true });
+  }
+
   if (method === "PATCH" && reminderMatch) {
     const body = await readBody(request);
     if (!body) return fail(400, "Некорректные данные.");
@@ -1085,6 +1093,5 @@ export default {
   },
   async scheduled(_controller: unknown, env: Env): Promise<void> {
     await advanceRecurringReminders(env.DB);
-    await deleteExpiredCompletedReminders(env.DB);
   }
 };
