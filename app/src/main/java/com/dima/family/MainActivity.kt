@@ -1199,7 +1199,7 @@ private fun ReminderCard(
             if (role == "CHILD" && reminder.assignedToUid == currentUid) when (reminder.status) {
                 "Ожидает" -> Button(
                     onClick = { onStatusChange("В процессе") },
-                    enabled = reminder.dueAt <= currentTime,
+                    enabled = isReminderDue(reminder, currentTime),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Сделаю")
@@ -1422,6 +1422,22 @@ private fun FamilyPlaceholderScreen(
 
 private fun formatDate(timestamp: Long): String {
     return SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(timestamp))
+}
+
+private fun isReminderDue(reminder: FamilyReminder, nowMillis: Long): Boolean {
+    if (reminder.repeatDays <= 0) return reminder.dueAt <= nowMillis
+
+    val zone = runCatching { java.time.ZoneId.of(reminder.timeZone) }
+        .getOrElse { java.time.ZoneId.systemDefault() }
+    val scheduled = java.time.Instant.ofEpochMilli(reminder.dueAt).atZone(zone)
+    val now = java.time.Instant.ofEpochMilli(nowMillis).atZone(zone)
+
+    // Weekday bits: Monday=1, Tuesday=2, ..., Sunday=64.
+    val todayBit = 1 shl (now.dayOfWeek.value - 1)
+    val todayIsSelected = (reminder.repeatDays and todayBit) != 0
+    val scheduledTimeHasPassed = !now.toLocalTime().isBefore(scheduled.toLocalTime())
+
+    return todayIsSelected && scheduledTimeHasPassed
 }
 
 data class FamilyReminder(
