@@ -579,6 +579,7 @@ private fun HomeScreen(
                 0 -> ReminderListScreen(
                     reminders = reminders,
                     role = session.role,
+                    currentUid = currentUid,
                     onAdd = { addDialog = true },
                     onStatusChange = { reminder, status ->
                         local.setStatus(reminder.id, status)
@@ -904,6 +905,7 @@ private fun FamilyMembersScreen(
 private fun ReminderListScreen(
     reminders: List<FamilyReminder>,
     role: String,
+    currentUid: String,
     onAdd: () -> Unit,
     onStatusChange: (FamilyReminder, String) -> Unit,
     onOpenAlarmSettings: () -> Unit
@@ -974,6 +976,7 @@ private fun ReminderListScreen(
                     ReminderCard(
                         reminder = reminder,
                         role = role,
+                        currentUid = currentUid,
                         onStatusChange = { status -> onStatusChange(reminder, status) }
                     )
                 }
@@ -986,6 +989,7 @@ private fun ReminderListScreen(
 private fun ReminderCard(
     reminder: FamilyReminder,
     role: String,
+    currentUid: String,
     onStatusChange: (String) -> Unit
 ) {
     Card(
@@ -1010,9 +1014,10 @@ private fun ReminderCard(
                 fontWeight = FontWeight.Medium
             )
 
-            if (role == "CHILD") when (reminder.status) {
+            if (role == "CHILD" && reminder.assignedToUid == currentUid) when (reminder.status) {
                 "Ожидает" -> Button(
                     onClick = { onStatusChange("В процессе") },
+                    enabled = reminder.dueAt <= System.currentTimeMillis(),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Сделаю")
