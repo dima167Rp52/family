@@ -49,6 +49,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -79,6 +80,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import org.json.JSONArray
 import org.json.JSONObject
 import android.media.AudioManager
@@ -756,7 +758,7 @@ private fun HomeScreen(
             displayName = session.displayName,
             members = members,
             onDismiss = { addDialog = false },
-            onSave = { title, dueAt, assignedTo ->
+            onSave = { title, dueAt, assignedTo, repeatDays, timeZone ->
                 val target = if (session.role == "CHILD") {
                     members.firstOrNull { it.uid == currentUid }
                 } else {
@@ -768,7 +770,7 @@ private fun HomeScreen(
                     scope.launch {
                         try {
                             val created = FamilyServerApi.addReminder(
-                                serverUrl, token, title, dueAt, target.uid
+                                serverUrl, token, title, dueAt, target.uid, repeatDays, timeZone
                             )
                             local.replaceAll((local.getAll().filter { it.id != created.id }) + created)
                             reminders = local.getAll()
@@ -1136,6 +1138,9 @@ private fun ReminderCard(
             Text(reminder.title, fontWeight = FontWeight.Bold, fontSize = 17.sp)
             Text("Кому: ${reminder.assignedTo}", fontSize = 13.sp)
             Text("Когда: ${formatDate(reminder.dueAt)}", fontSize = 13.sp)
+            if (reminder.repeatDays > 0) {
+                Text("Повтор: ${repeatDaysLabel(reminder.repeatDays)}", fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
+            }
             Text(
                 text = "Этап: ${reminder.status}",
                 color = when (reminder.status) {
@@ -1315,7 +1320,10 @@ data class FamilyReminder(
     val dueAt: Long,
     val assignedTo: String,
     val status: String,
-    val assignedToUid: String = ""
+    val assignedToUid: String = "",
+    val repeatDays: Int = 0,
+    val timeZone: String = "UTC",
+    val nextDueAt: Long? = null
 )
 
 class ReminderRepository(context: Context) {
@@ -1333,7 +1341,10 @@ class ReminderRepository(context: Context) {
                     dueAt = item.optLong("dueAt"),
                     assignedTo = item.optString("assignedTo"),
                     status = item.optString("status", "Ожидает"),
-                    assignedToUid = item.optString("assignedToUid", "")
+                    assignedToUid = item.optString("assignedToUid", ""),
+                    repeatDays = item.optInt("repeatDays", 0),
+                    timeZone = item.optString("timeZone", "UTC"),
+                    nextDueAt = item.optLong("nextDueAt").takeIf { it > 0L }
                 )
             }
         } catch (_: Exception) {
@@ -1358,6 +1369,14 @@ class ReminderRepository(context: Context) {
         save(getAll().map { if (it.id == id) it.copy(status = status) else it })
     }
 
+    fun setOccurrence(id: Long, dueAt: Long): FamilyReminder? {
+        val updated = getAll().map {
+            if (it.id == id) it.copy(dueAt = dueAt, status = "Ожидает") else it
+        }
+        save(updated)
+        return updated.firstOrNull { it.id == id }
+    }
+
     fun replaceAll(items: List<FamilyReminder>) {
         save(items)
     }
@@ -1373,6 +1392,9 @@ class ReminderRepository(context: Context) {
                     .put("assignedTo", reminder.assignedTo)
                     .put("status", reminder.status)
                     .put("assignedToUid", reminder.assignedToUid)
+                    .put("repeatDays", reminder.repeatDays)
+                    .put("timeZone", reminder.timeZone)
+                    .put("nextDueAt", reminder.nextDueAt ?: 0L)
             )
         }
         preferences.edit().putString("items", array.toString()).apply()
@@ -1380,33 +1402,56 @@ class ReminderRepository(context: Context) {
 }
 
 private object ReminderScheduler {
-    @SuppressLint("ScheduleExactAlarm")
     fun schedule(context: Context, reminder: FamilyReminder) {
+        scheduleAt(context, reminder.id, reminder.dueAt, reminder.repeatDays, reminder.timeZone)
+    }
+
+    fun scheduleNext(context: Context, id: Long, afterAt: Long, repeatDays: Int, timeZone: String) {
+        if (repeatDays <= 0) return
+        val zone = TimeZone.getTimeZone(timeZone)
+        val calendar = Calendar.getInstance(zone).apply {
+            timeInMillis = afterAt
+            set(Calendar.MILLISECOND, 0)
+        }
+        repeat(7) {
+            calendar.add(Calendar.DAY_OF_MONTH, 1)
+            val bit = when (calendar.get(Calendar.DAY_OF_WEEK)) {
+                Calendar.MONDAY -> 1
+                Calendar.TUESDAY -> 2
+                Calendar.WEDNESDAY -> 4
+                Calendar.THURSDAY -> 8
+                Calendar.FRIDAY -> 16
+                Calendar.SATURDAY -> 32
+                else -> 64
+            }
+            if ((repeatDays and bit) != 0) {
+                scheduleAt(context, id, calendar.timeInMillis, repeatDays, timeZone)
+                return
+            }
+        }
+    }
+
+    @SuppressLint("ScheduleExactAlarm")
+    fun scheduleAt(context: Context, id: Long, dueAt: Long, repeatDays: Int, timeZone: String) {
         val alarmManager = context.getSystemService(AlarmManager::class.java)
         val intent = Intent(context, ReminderAlarmReceiver::class.java)
-            .putExtra("reminder_id", reminder.id)
+            .putExtra("reminder_id", id)
+            .putExtra("occurrence_due_at", dueAt)
+            .putExtra("repeat_days", repeatDays)
+            .putExtra("repeat_time_zone", timeZone)
 
         val pendingIntent = PendingIntent.getBroadcast(
             context,
-            ReminderNotifications.notificationId(reminder.id),
+            ReminderNotifications.notificationId(id),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val triggerAt = maxOf(reminder.dueAt, System.currentTimeMillis() + 1000L)
-
+        val triggerAt = maxOf(dueAt, System.currentTimeMillis() + 1000L)
         if (Build.VERSION.SDK_INT < 31 || alarmManager.canScheduleExactAlarms()) {
-            alarmManager.setExactAndAllowWhileIdle(
-                AlarmManager.RTC_WAKEUP,
-                triggerAt,
-                pendingIntent
-            )
+            alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
         } else {
-            alarmManager.setAndAllowWhileIdle(
-                AlarmManager.RTC_WAKEUP,
-                triggerAt,
-                pendingIntent
-            )
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
         }
     }
 }
@@ -1509,7 +1554,19 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         val role = context.getSharedPreferences("family_profile", Context.MODE_PRIVATE)
             .getString("role", null)
         if (role != "CHILD") return
-        val reminder = ReminderRepository(context).getAll().firstOrNull { it.id == id } ?: return
+
+        val repository = ReminderRepository(context)
+        var reminder = repository.getAll().firstOrNull { it.id == id } ?: return
+        if (reminder.repeatDays > 0) {
+            val occurrenceAt = intent.getLongExtra("occurrence_due_at", reminder.dueAt)
+            ReminderScheduler.scheduleNext(
+                context, reminder.id, occurrenceAt, reminder.repeatDays, reminder.timeZone
+            )
+            reminder = repository.setOccurrence(id, occurrenceAt) ?: reminder.copy(
+                dueAt = occurrenceAt,
+                status = "Ожидает"
+            )
+        }
         if (reminder.status != "Ожидает") return
 
         val serviceIntent = Intent(context, ReminderAlarmService::class.java)
@@ -1614,11 +1671,19 @@ class BootReceiver : BroadcastReceiver() {
             .getString("role", null)
         if (role != "CHILD") return
 
+        val now = System.currentTimeMillis()
         ReminderRepository(context)
             .getAll()
-            .filter { it.status == "Ожидает" }
+            .filter { it.repeatDays > 0 || it.status == "Ожидает" }
             .forEach { reminder ->
-                ReminderScheduler.schedule(context, reminder)
+                val triggerAt = if (
+                    reminder.repeatDays > 0 &&
+                    reminder.status != "Ожидает" &&
+                    reminder.nextDueAt != null
+                ) reminder.nextDueAt else reminder.dueAt
+                ReminderScheduler.scheduleAt(
+                    context, reminder.id, triggerAt, reminder.repeatDays, reminder.timeZone
+                )
             }
     }
 }
