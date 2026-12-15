@@ -1,6 +1,8 @@
 interface Env {
   DB: D1Database;
   PASSWORD_PEPPER: string;
+  UPLOADS?: R2Bucket;
+  FCM_SERVICE_ACCOUNT_JSON?: string;
 }
 
 type UserRow = {
@@ -15,7 +17,123 @@ type UserRow = {
 
 const encoder = new TextEncoder();
 const STATUSES = new Set(["Ожидает", "В процессе", "Готово"]);
-const INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; 
+let cachedFcmAccessToken = "";
+let cachedFcmAccessUntil = 0;
+let cachedFcmProjectId = "";
+
+function base64UrlText(value: string): string {
+  return base64Url(encoder.encode(value));
+}
+
+async function getFcmAccess(env: Env): Promise<{ token: string; projectId: string } | null> {
+  const raw = text(env.FCM_SERVICE_ACCOUNT_JSON);
+  if (!raw) return null;
+  if (cachedFcmAccessToken && Date.now() < cachedFcmAccessUntil - 60000) {
+    return { token: cachedFcmAccessToken, projectId: cachedFcmProjectId };
+  }
+
+  const service = JSON.parse(raw) as {
+    project_id?: string;
+    client_email?: string;
+    private_key?: string;
+  };
+  if (!service.project_id || !service.client_email || !service.private_key) {
+    throw new Error("FCM service account JSON is missing required fields.");
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlText(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const claim = base64UrlText(JSON.stringify({
+    iss: service.client_email,
+    scope: "https://www.googleapis.com/auth/firebase.messaging",
+    aud: "https://oauth2.googleapis.com/token",
+    iat: now,
+    exp: now + 3600
+  }));
+  const unsigned = header + "." + claim;
+  const pem = service.private_key.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g, "");
+  const binary = atob(pem);
+  const keyBytes = Uint8Array.from(binary, char => char.charCodeAt(0));
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    keyBytes,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const signature = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    encoder.encode(unsigned)
+  );
+  const assertion = unsigned + "." + base64Url(new Uint8Array(signature));
+  const response = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion
+    })
+  });
+  if (!response.ok) throw new Error("Could not obtain FCM access token: " + response.status);
+  const payload = await response.json() as { access_token: string; expires_in?: number };
+  cachedFcmAccessToken = payload.access_token;
+  cachedFcmAccessUntil = Date.now() + (payload.expires_in ?? 3600) * 1000;
+  cachedFcmProjectId = service.project_id;
+  return { token: cachedFcmAccessToken, projectId: cachedFcmProjectId };
+}
+
+async function pushToParents(
+  db: D1Database,
+  env: Env,
+  familyId: string,
+  senderId: string,
+  title: string,
+  body: string
+): Promise<void> {
+  try {
+    const access = await getFcmAccess(env);
+    if (!access) return;
+    const parents = await all<{ token: string }>(
+      db,
+      `SELECT p.token FROM push_tokens p
+       JOIN users u ON u.id = p.user_id
+       WHERE u.family_id = ? AND u.role = 'PARENT' AND u.id != ?`,
+      familyId,
+      senderId
+    );
+    await Promise.all(parents.map(async row => {
+      const response = await fetch(
+        `https://fcm.googleapis.com/v1/projects/${access.projectId}/messages:send`,
+        {
+          method: "POST",
+          headers: {
+            "Authorization": "Bearer " + access.token,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            message: {
+              token: row.token,
+              notification: { title, body },
+              android: { priority: "HIGH" }
+            }
+          })
+        }
+      );
+      if (!response.ok) {
+        const details = await response.text();
+        if (details.includes("UNREGISTERED") || details.includes("INVALID_ARGUMENT")) {
+          await run(db, "DELETE FROM push_tokens WHERE token = ?", row.token);
+        }
+        console.warn("FCM send failed:", response.status, details.slice(0, 300));
+      }
+    }));
+  } catch (error) {
+    console.error("FCM notification error:", error);
+  }
+}
+
 
 function corsHeaders(): HeadersInit {
   return {
@@ -333,6 +451,21 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   const user = await currentUser(request, DB);
   if (user instanceof Response) return user;
 
+  if (method === "POST" && path === "/api/push/register") {
+    const body = await readBody(request);
+    if (!body) return fail(400, "Некорректные данные.");
+    const pushToken = text(body.token);
+    if (!pushToken || pushToken.length > 4096) return fail(422, "Некорректный push-токен.");
+    await run(
+      DB,
+      "INSERT INTO push_tokens (user_id, token, created_at) VALUES (?, ?, ?) ON CONFLICT(token) DO UPDATE SET user_id = excluded.user_id, created_at = excluded.created_at",
+      user.id,
+      pushToken,
+      Date.now()
+    );
+    return json({ ok: true });
+  }
+
   if (method === "GET" && path === "/api/me") {
     return json({
       uid: user.id,
@@ -473,6 +606,79 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     });
   }
 
+  if (method === "POST" && path === "/api/attachments") {
+    if (!env.UPLOADS) return fail(503, "Хранилище файлов ещё не подключено.");
+    if (!user.family_id) return fail(409, "Сначала вступи в семью.");
+    if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    const declaredLength = Number(request.headers.get("Content-Length") ?? "0");
+    if (declaredLength > 10 * 1024 * 1024) return fail(413, "Максимальный размер файла — 10 МБ.");
+    const bytes = await request.arrayBuffer();
+    if (bytes.byteLength === 0) return fail(422, "Файл пустой.");
+    if (bytes.byteLength > 10 * 1024 * 1024) return fail(413, "Максимальный размер файла — 10 МБ.");
+
+    let fileName = "file";
+    try {
+      fileName = decodeURIComponent(request.headers.get("X-File-Name") ?? "file");
+    } catch {
+      return fail(422, "Некорректное имя файла.");
+    }
+    fileName = fileName.replace(/[\\/\\r\\n\\0]/g, "_").slice(0, 160) || "file";
+    const mimeType = text(request.headers.get("Content-Type")) || "application/octet-stream";
+    const attachmentId = newId();
+    const objectKey = user.family_id + "/" + attachmentId;
+    await env.UPLOADS.put(objectKey, bytes, { httpMetadata: { contentType: mimeType } });
+    try {
+      await run(
+        DB,
+        `INSERT INTO attachments
+         (id, family_id, object_key, file_name, mime_type, size, uploaded_by_uid, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        attachmentId,
+        user.family_id,
+        objectKey,
+        fileName,
+        mimeType,
+        bytes.byteLength,
+        user.id,
+        Date.now()
+      );
+    } catch (error) {
+      await env.UPLOADS.delete(objectKey);
+      throw error;
+    }
+    return json({
+      id: attachmentId,
+      file_name: fileName,
+      mime_type: mimeType,
+      size: bytes.byteLength
+    }, 201);
+  }
+
+  const attachmentMatch = path.match(/^\\/api\\/attachments\\/([A-Za-z0-9_-]+)$/);
+  if (method === "GET" && attachmentMatch) {
+    if (!env.UPLOADS) return fail(503, "Хранилище файлов ещё не подключено.");
+    if (!user.family_id) return fail(409, "Сначала вступи в семью.");
+    const attachment = await first<{
+      object_key: string;
+      file_name: string;
+      mime_type: string;
+    }>(
+      DB,
+      "SELECT object_key, file_name, mime_type FROM attachments WHERE id = ? AND family_id = ?",
+      attachmentMatch[1],
+      user.family_id
+    );
+    if (!attachment) return fail(404, "Файл не найден.");
+    const object = await env.UPLOADS.get(attachment.object_key);
+    if (!object) return fail(404, "Файл больше не существует в хранилище.");
+    const headers = new Headers(corsHeaders());
+    object.writeHttpMetadata(headers);
+    headers.set("Content-Type", attachment.mime_type || "application/octet-stream");
+    headers.set("Content-Disposition", "attachment; filename*=UTF-8''" + encodeURIComponent(attachment.file_name));
+    headers.set("Cache-Control", "private, no-store");
+    return new Response(object.body, { headers });
+  }
+
   if (path === "/api/reminders" && method === "GET") {
     if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
     if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
@@ -547,14 +753,15 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     const status = text(body.status);
     if (!STATUSES.has(status)) return fail(422, "Неизвестный этап напоминания.");
     if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
-    const reminder = await first<{ assigned_to_uid: string }>(
+    const reminder = await first<{ assigned_to_uid: string; status: string; title: string }>(
       DB,
-      "SELECT assigned_to_uid FROM reminders WHERE id = ? AND family_id = ?",
+      "SELECT assigned_to_uid, status, title FROM reminders WHERE id = ? AND family_id = ?",
       reminderId,
       user.family_id
     );
     if (!reminder) return fail(404, "Напоминание не найдено.");
-    if (user.role === "CHILD" && reminder.assigned_to_uid !== user.id) {
+    if (user.role !== "CHILD") return fail(403, "Менять этапы напоминаний может только ребёнок.");
+    if (reminder.assigned_to_uid !== user.id) {
       return fail(403, "Это напоминание назначено другому участнику.");
     }
     await run(
@@ -572,6 +779,9 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
        FROM reminders WHERE id = ?`,
       reminderId
     );
+    if (user.role === "CHILD" && status === "В процессе" && reminder.status !== status) {
+      await pushToParents(DB, env, user.family_id, user.id, "Family · Напоминание принято", user.display_name + " нажал(а) «Сделаю»: " + reminder.title);
+    }
     return json(updated);
   }
 
@@ -581,9 +791,12 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     const afterId = Math.max(0, Number(url.searchParams.get("after_id") ?? "0") || 0);
     const rows = await all(
       DB,
-      `SELECT id, sender_uid, sender_name, text, created_at
-       FROM messages WHERE family_id = ? AND id > ?
-       ORDER BY id DESC LIMIT 100`,
+      `SELECT m.id, m.sender_uid, m.sender_name, m.text, m.created_at,
+              a.id AS attachment_id, a.file_name AS attachment_name,
+              a.mime_type AS attachment_mime_type, a.size AS attachment_size
+       FROM messages m LEFT JOIN attachments a ON a.id = m.attachment_id
+       WHERE m.family_id = ? AND m.id > ?
+       ORDER BY m.id DESC LIMIT 100`,
       user.family_id,
       afterId
     );
@@ -595,24 +808,50 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     if (!body) return fail(400, "Некорректные данные.");
     if (!user.family_id) return fail(409, "Сначала вступи в семью или создай её.");
     const messageText = text(body.text);
-    if (!messageText || messageText.length > 1000) return fail(422, "Сообщение должно содержать от 1 до 1000 символов.");
+    const attachmentId = text(body.attachment_id) || null;
+    if ((!messageText && !attachmentId) || messageText.length > 1000) {
+      return fail(422, "Добавь текст сообщения или файл.");
+    }
     if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
+    let attachmentName = "";
+    if (attachmentId) {
+      const attachment = await first<{ file_name: string }>(
+        DB,
+        "SELECT file_name FROM attachments WHERE id = ? AND family_id = ?",
+        attachmentId,
+        user.family_id
+      );
+      if (!attachment) return fail(404, "Вложение не найдено в этой семье.");
+      attachmentName = attachment.file_name;
+    }
     const inserted = await first<{ id: number }>(
       DB,
-      `INSERT INTO messages (family_id, sender_uid, sender_name, text, created_at)
-       VALUES (?, ?, ?, ?, ?) RETURNING id`,
+      `INSERT INTO messages (family_id, sender_uid, sender_name, text, created_at, attachment_id)
+       VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
       user.family_id,
       user.id,
       user.display_name,
       messageText,
-      Date.now()
+      Date.now(),
+      attachmentId
     );
     if (!inserted) return fail(500, "Не удалось отправить сообщение.");
     const message = await first(
       DB,
-      "SELECT id, sender_uid, sender_name, text, created_at FROM messages WHERE id = ?",
+      `SELECT m.id, m.sender_uid, m.sender_name, m.text, m.created_at,
+              a.id AS attachment_id, a.file_name AS attachment_name,
+              a.mime_type AS attachment_mime_type, a.size AS attachment_size
+       FROM messages m LEFT JOIN attachments a ON a.id = m.attachment_id
+       WHERE m.id = ?`,
       inserted.id
     );
+    if (user.role === "CHILD") {
+      await pushToParents(
+        DB, env, user.family_id, user.id,
+        "Family · Новое сообщение от " + user.display_name,
+        messageText || ("Отправлен файл: " + attachmentName)
+      );
+    }
     return json(message, 201);
   }
 
