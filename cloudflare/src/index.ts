@@ -1,7 +1,6 @@
 interface Env {
   DB: D1Database;
   PASSWORD_PEPPER: string;
-  UPLOADS?: R2Bucket;
   FCM_SERVICE_ACCOUNT_JSON?: string;
 }
 
@@ -607,45 +606,61 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   }
 
   if (method === "POST" && path === "/api/attachments") {
-    if (!env.UPLOADS) return fail(503, "Хранилище файлов ещё не подключено.");
     if (!user.family_id) return fail(409, "Сначала вступи в семью.");
     if (!(await isFamilyMember(DB, user.family_id, user.id))) return fail(403, "Нет доступа к этой семье.");
     const declaredLength = Number(request.headers.get("Content-Length") ?? "0");
-    if (declaredLength > 10 * 1024 * 1024) return fail(413, "Максимальный размер файла — 10 МБ.");
-    const bytes = await request.arrayBuffer();
+    const maxSize = 10 * 1024 * 1024;
+    const chunkSize = 1_000_000;
+    if (declaredLength > maxSize) return fail(413, "Максимальный размер файла — 10 МБ.");
+    const bytes = new Uint8Array(await request.arrayBuffer());
     if (bytes.byteLength === 0) return fail(422, "Файл пустой.");
-    if (bytes.byteLength > 10 * 1024 * 1024) return fail(413, "Максимальный размер файла — 10 МБ.");
+    if (bytes.byteLength > maxSize) return fail(413, "Максимальный размер файла — 10 МБ.");
 
     let fileName = "file";
     try {
-      fileName = decodeURIComponent((request.headers.get("X-File-Name") ?? "file").replace(/\+/g, " "));
+      fileName = decodeURIComponent((request.headers.get("X-File-Name") ?? "file").replace(/\\+/g, " "));
     } catch {
       return fail(422, "Некорректное имя файла.");
     }
-    fileName = fileName.replace(/[\/\\\r\n\0]/g, "_").slice(0, 160) || "file";
+    fileName = fileName.replace(/[\\/\\\\\\r\\n\\0]/g, "_").slice(0, 160) || "file";
     const mimeType = text(request.headers.get("Content-Type")) || "application/octet-stream";
     const attachmentId = newId();
-    const objectKey = user.family_id + "/" + attachmentId;
-    await env.UPLOADS.put(objectKey, bytes, { httpMetadata: { contentType: mimeType } });
-    try {
-      await run(
-        DB,
+    const now = Date.now();
+
+    const statements = [
+      DB.prepare(
         `INSERT INTO attachments
          (id, family_id, object_key, file_name, mime_type, size, uploaded_by_uid, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
         attachmentId,
         user.family_id,
-        objectKey,
+        "d1:" + attachmentId,
         fileName,
         mimeType,
         bytes.byteLength,
         user.id,
-        Date.now()
+        now
+      )
+    ];
+
+    let chunkIndex = 0;
+    for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+      const chunk = bytes.slice(offset, Math.min(offset + chunkSize, bytes.byteLength));
+      statements.push(
+        DB.prepare(
+          "INSERT INTO attachment_chunks (attachment_id, chunk_index, data) VALUES (?, ?, ?)"
+        ).bind(attachmentId, chunkIndex++, chunk)
       );
-    } catch (error) {
-      await env.UPLOADS.delete(objectKey);
-      throw error;
     }
+
+    try {
+      await DB.batch(statements);
+    } catch (error) {
+      console.error("D1 attachment save failed:", error);
+      return fail(507, "Не удалось сохранить файл в бесплатном хранилище D1. Возможно, место закончилось.");
+    }
+
     return json({
       id: attachmentId,
       file_name: fileName,
@@ -654,29 +669,44 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     }, 201);
   }
 
-  const attachmentMatch = path.match(/^\/api\/attachments\/([A-Za-z0-9_-]+)$/);
+  const attachmentMatch = path.match(/^\\/api\\/attachments\\/([A-Za-z0-9_-]+)$/);
   if (method === "GET" && attachmentMatch) {
-    if (!env.UPLOADS) return fail(503, "Хранилище файлов ещё не подключено.");
     if (!user.family_id) return fail(409, "Сначала вступи в семью.");
     const attachment = await first<{
-      object_key: string;
       file_name: string;
       mime_type: string;
+      size: number;
     }>(
       DB,
-      "SELECT object_key, file_name, mime_type FROM attachments WHERE id = ? AND family_id = ?",
+      "SELECT file_name, mime_type, size FROM attachments WHERE id = ? AND family_id = ?",
       attachmentMatch[1],
       user.family_id
     );
     if (!attachment) return fail(404, "Файл не найден.");
-    const object = await env.UPLOADS.get(attachment.object_key);
-    if (!object) return fail(404, "Файл больше не существует в хранилище.");
+
+    const chunks = await all<{ chunk_index: number; data: ArrayBuffer | Uint8Array }>(
+      DB,
+      "SELECT chunk_index, data FROM attachment_chunks WHERE attachment_id = ? ORDER BY chunk_index",
+      attachmentMatch[1]
+    );
+    if (chunks.length === 0) return fail(404, "Файл не найден в хранилище.");
+    const output = new Uint8Array(attachment.size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      const part = chunk.data instanceof ArrayBuffer
+        ? new Uint8Array(chunk.data)
+        : new Uint8Array(chunk.data);
+      output.set(part, offset);
+      offset += part.byteLength;
+    }
+    if (offset !== attachment.size) return fail(500, "Файл сохранён не полностью.");
+
     const headers = new Headers(corsHeaders());
-    object.writeHttpMetadata(headers);
     headers.set("Content-Type", attachment.mime_type || "application/octet-stream");
+    headers.set("Content-Length", String(attachment.size));
     headers.set("Content-Disposition", "attachment; filename*=UTF-8''" + encodeURIComponent(attachment.file_name));
     headers.set("Cache-Control", "private, no-store");
-    return new Response(object.body, { headers });
+    return new Response(output, { headers });
   }
 
   if (path === "/api/reminders" && method === "GET") {
