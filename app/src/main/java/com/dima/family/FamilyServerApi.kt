@@ -51,7 +51,8 @@ data class FamilyMessage(
     val attachmentId: String? = null,
     val attachmentName: String? = null,
     val attachmentMimeType: String? = null,
-    val attachmentSize: Long = 0L
+    val attachmentSize: Long = 0L,
+    val editedAt: Date? = null
 )
 
 data class FamilyAttachment(
@@ -306,7 +307,8 @@ object FamilyServerApi {
                 attachmentId = value.optString("attachment_id").takeIf { it.isNotBlank() && it != "null" },
                 attachmentName = value.optString("attachment_name").takeIf { it.isNotBlank() && it != "null" },
                 attachmentMimeType = value.optString("attachment_mime_type").takeIf { it.isNotBlank() && it != "null" },
-                attachmentSize = value.optLong("attachment_size")
+                attachmentSize = value.optLong("attachment_size"),
+                editedAt = value.optLong("edited_at").takeIf { it > 0 }?.let(::Date)
             )
         }
     }
@@ -320,6 +322,25 @@ object FamilyServerApi {
         val body = JSONObject().put("text", text)
         if (!attachmentId.isNullOrBlank()) body.put("attachment_id", attachmentId)
         request(serverUrl, "/api/messages", "POST", token, body)
+    }
+
+    suspend fun editMessage(
+        serverUrl: String,
+        token: String,
+        messageId: String,
+        text: String
+    ) {
+        request(
+            serverUrl,
+            "/api/messages/$messageId",
+            "PATCH",
+            token,
+            JSONObject().put("text", text)
+        )
+    }
+
+    suspend fun deleteMessage(serverUrl: String, token: String, messageId: String) {
+        request(serverUrl, "/api/messages/$messageId", "DELETE", token)
     }
 
     suspend fun registerPushToken(serverUrl: String, token: String, pushToken: String) {
