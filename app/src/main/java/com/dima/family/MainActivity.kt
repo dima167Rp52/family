@@ -568,7 +568,7 @@ private fun HomeScreen(
                 if (session.role == "CHILD") {
                     remoteReminders
                         .filter { it.assignedToUid == currentUid }
-                        .filter { it.status == "Ожидает" || (it.repeatDays > 0 && it.nextDueAt != null) }
+                        .filter { it.status == "Ожидает" || it.repeatDays > 0 }
                         .forEach { ReminderScheduler.schedule(context, it) }
                 }
                 error = ""
@@ -1078,9 +1078,19 @@ private fun ReminderListScreen(
     onOpenAlarmSettings: () -> Unit
 ) {
     val context = LocalContext.current
-    val needsExactAlarmAccess = remember {
-        Build.VERSION.SDK_INT >= 31 &&
-            !(context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms())
+    var needsExactAlarmAccess by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT >= 31 &&
+                !context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+        )
+    }
+
+    LaunchedEffect(role) {
+        while (true) {
+            needsExactAlarmAccess = Build.VERSION.SDK_INT >= 31 &&
+                !context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+            kotlinx.coroutines.delay(2000L)
+        }
     }
 
     Column(
@@ -1553,7 +1563,7 @@ private object ReminderScheduler {
             alarmManager.cancel(it)
             it.cancel()
         }
-        state(context).edit().remove("scheduled_$id").apply()
+        state(context).edit().remove("scheduled_$id").remove("exact_$id").apply()
     }
 
     private fun lastFiredAt(context: Context, id: Long): Long =
@@ -1563,6 +1573,7 @@ private object ReminderScheduler {
         state(context).edit()
             .putLong("fired_$id", occurrenceAt)
             .remove("scheduled_$id")
+            .remove("exact_$id")
             .apply()
     }
 
@@ -1626,7 +1637,11 @@ private object ReminderScheduler {
 
         val existing = pendingIntent(context, reminder.id, PendingIntent.FLAG_NO_CREATE)
         val recordedAt = state(context).getLong("scheduled_${reminder.id}", 0L)
-        val isRegisteredForTarget = existing != null && recordedAt == targetAt
+        val exactAllowed = Build.VERSION.SDK_INT < 31 ||
+            context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+        val recordedExact = state(context).getBoolean("exact_${reminder.id}", false)
+        val isRegisteredForTarget =
+            existing != null && recordedAt == targetAt && recordedExact == exactAllowed
 
         if (force || !isRegisteredForTarget) {
             scheduleAt(context, reminder.id, targetAt, reminder.repeatDays, reminder.timeZone)
@@ -1657,18 +1672,25 @@ private object ReminderScheduler {
 
         val triggerAt = maxOf(dueAt, System.currentTimeMillis() + 1000L)
         try {
-            if (Build.VERSION.SDK_INT < 31 || alarmManager.canScheduleExactAlarms()) {
+            val exactAllowed = Build.VERSION.SDK_INT < 31 || alarmManager.canScheduleExactAlarms()
+            if (exactAllowed) {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
             } else {
                 // Fallback only: Android may delay an inexact alarm while the device is idle.
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
             }
-            state(context).edit().putLong("scheduled_$id", dueAt).apply()
+            state(context).edit()
+                .putLong("scheduled_$id", dueAt)
+                .putBoolean("exact_$id", exactAllowed)
+                .apply()
         } catch (_: SecurityException) {
             // Permission may have been revoked between the permission check and setExact.
             runCatching {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
-                state(context).edit().putLong("scheduled_$id", dueAt).apply()
+                state(context).edit()
+                    .putLong("scheduled_$id", dueAt)
+                    .putBoolean("exact_$id", false)
+                    .apply()
             }
         }
     }
@@ -1891,7 +1913,8 @@ class BootReceiver : BroadcastReceiver() {
                 Intent.ACTION_BOOT_COMPLETED,
                 Intent.ACTION_MY_PACKAGE_REPLACED,
                 Intent.ACTION_TIME_CHANGED,
-                Intent.ACTION_TIMEZONE_CHANGED
+                Intent.ACTION_TIMEZONE_CHANGED,
+                AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED
             )
         ) return
         val role = context.getSharedPreferences("family_profile", Context.MODE_PRIVATE)
@@ -1900,7 +1923,7 @@ class BootReceiver : BroadcastReceiver() {
 
         ReminderRepository(context)
             .getAll()
-            .filter { it.status == "Ожидает" || (it.repeatDays > 0 && it.nextDueAt != null) }
+            .filter { it.status == "Ожидает" || it.repeatDays > 0 }
             .forEach { reminder -> ReminderScheduler.schedule(context, reminder, force = true) }
     }
 }
