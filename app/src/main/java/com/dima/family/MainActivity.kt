@@ -544,8 +544,8 @@ private fun HomeScreen(
             if (session.role != "CHILD") return
             local.getAll()
                 .filter { it.assignedToUid == currentUid }
-                .filter { it.status == "Ожидает" || (it.repeatDays > 0 && it.nextDueAt != null) }
-                .forEach { ReminderScheduler.schedule(context, it) }
+                .filter { it.status == "Ожидает" || it.repeatDays > 0 }
+                .forEach { ReminderScheduler.schedule(context, it, force = true) }
         }
 
         restoreLocalAlarms()
@@ -1532,48 +1532,41 @@ class ReminderRepository(context: Context) {
 }
 
 private object ReminderScheduler {
-    fun cancel(context: Context, id: Long) {
-        val alarmManager = context.getSystemService(AlarmManager::class.java)
+    private const val STATE_PREFS = "family_alarm_state"
+
+    private fun state(context: Context) =
+        context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+
+    private fun pendingIntent(context: Context, id: Long, flags: Int): PendingIntent? {
         val intent = Intent(context, ReminderAlarmReceiver::class.java)
-        val pendingIntent = PendingIntent.getBroadcast(
+        return PendingIntent.getBroadcast(
             context,
             ReminderNotifications.notificationId(id),
             intent,
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            flags or PendingIntent.FLAG_IMMUTABLE
         )
-        if (pendingIntent != null) {
-            alarmManager.cancel(pendingIntent)
-            pendingIntent.cancel()
+    }
+
+    fun cancel(context: Context, id: Long) {
+        val alarmManager = context.getSystemService(AlarmManager::class.java)
+        pendingIntent(context, id, PendingIntent.FLAG_NO_CREATE)?.let {
+            alarmManager.cancel(it)
+            it.cancel()
         }
+        state(context).edit().remove("scheduled_$id").apply()
     }
 
     private fun lastFiredAt(context: Context, id: Long): Long =
-        context.getSharedPreferences("family_alarm_state", Context.MODE_PRIVATE)
-            .getLong("fired_$id", 0L)
+        state(context).getLong("fired_$id", 0L)
 
     fun markDelivered(context: Context, id: Long, occurrenceAt: Long) {
-        context.getSharedPreferences("family_alarm_state", Context.MODE_PRIVATE)
-            .edit().putLong("fired_$id", occurrenceAt).apply()
+        state(context).edit()
+            .putLong("fired_$id", occurrenceAt)
+            .remove("scheduled_$id")
+            .apply()
     }
 
-    fun schedule(context: Context, reminder: FamilyReminder) {
-        val firedAt = lastFiredAt(context, reminder.id)
-        // Once the current weekly occurrence has fired, restore the next weekday,
-        // including after a device reboot or app restart.
-        val targetAt = if (
-            reminder.repeatDays > 0 &&
-            reminder.nextDueAt != null &&
-            firedAt >= reminder.dueAt
-        ) reminder.nextDueAt else reminder.dueAt
-
-        // Do not repeatedly replay the same overdue occurrence after its alarm was delivered.
-        if (targetAt <= System.currentTimeMillis() && firedAt >= targetAt) {
-            return
-        }
-        scheduleAt(context, reminder.id, targetAt, reminder.repeatDays, reminder.timeZone)
-    }
-
-    fun scheduleNext(context: Context, id: Long, afterAt: Long, repeatDays: Int, timeZone: String): Long? {
+    private fun nextOccurrenceAt(afterAt: Long, repeatDays: Int, timeZone: String): Long? {
         if (repeatDays <= 0) return null
         val zone = TimeZone.getTimeZone(timeZone)
         val calendar = Calendar.getInstance(zone).apply {
@@ -1592,13 +1585,58 @@ private object ReminderScheduler {
                 Calendar.SATURDAY -> 32
                 else -> 64
             }
-            val nextAt = calendar.timeInMillis
-            if ((repeatDays and bit) != 0 && nextAt > now) {
-                scheduleAt(context, id, nextAt, repeatDays, timeZone)
-                return nextAt
-            }
+            val candidate = calendar.timeInMillis
+            if ((repeatDays and bit) != 0 && candidate > now) return candidate
         }
         return null
+    }
+
+    /**
+     * Reconciles the alarm for this reminder with the expected occurrence.
+     * Android has no public API to enumerate arbitrary AlarmManager entries, so
+     * we verify both the PendingIntent and our persisted target timestamp. On
+     * app start and reboot, force=true re-registers the alarm regardless.
+     */
+    fun schedule(context: Context, reminder: FamilyReminder, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val firedAt = lastFiredAt(context, reminder.id)
+
+        val targetAt: Long? = if (reminder.repeatDays > 0) {
+            val currentOccurrenceHandled =
+                reminder.status == "В процессе" ||
+                reminder.status == "Готово" ||
+                firedAt >= reminder.dueAt
+
+            if (currentOccurrenceHandled) {
+                reminder.nextDueAt?.takeIf { it > 0L }
+                    ?: nextOccurrenceAt(reminder.dueAt, reminder.repeatDays, reminder.timeZone)
+            } else {
+                reminder.dueAt
+            }
+        } else {
+            if (reminder.status != "Ожидает" ||
+                (reminder.dueAt <= now && firedAt >= reminder.dueAt)
+            ) null else reminder.dueAt
+        }
+
+        if (targetAt == null) {
+            if (reminder.repeatDays <= 0) cancel(context, reminder.id)
+            return
+        }
+
+        val existing = pendingIntent(context, reminder.id, PendingIntent.FLAG_NO_CREATE)
+        val recordedAt = state(context).getLong("scheduled_${reminder.id}", 0L)
+        val isRegisteredForTarget = existing != null && recordedAt == targetAt
+
+        if (force || !isRegisteredForTarget) {
+            scheduleAt(context, reminder.id, targetAt, reminder.repeatDays, reminder.timeZone)
+        }
+    }
+
+    fun scheduleNext(context: Context, id: Long, afterAt: Long, repeatDays: Int, timeZone: String): Long? {
+        val nextAt = nextOccurrenceAt(afterAt, repeatDays, timeZone) ?: return null
+        scheduleAt(context, id, nextAt, repeatDays, timeZone)
+        return nextAt
     }
 
     @SuppressLint("ScheduleExactAlarm")
@@ -1610,7 +1648,7 @@ private object ReminderScheduler {
             .putExtra("repeat_days", repeatDays)
             .putExtra("repeat_time_zone", timeZone)
 
-        val pendingIntent = PendingIntent.getBroadcast(
+        val operation = PendingIntent.getBroadcast(
             context,
             ReminderNotifications.notificationId(id),
             intent,
@@ -1618,10 +1656,20 @@ private object ReminderScheduler {
         )
 
         val triggerAt = maxOf(dueAt, System.currentTimeMillis() + 1000L)
-        if (Build.VERSION.SDK_INT < 31 || alarmManager.canScheduleExactAlarms()) {
-            alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
-        } else {
-            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
+        try {
+            if (Build.VERSION.SDK_INT < 31 || alarmManager.canScheduleExactAlarms()) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
+            } else {
+                // Fallback only: Android may delay an inexact alarm while the device is idle.
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
+            }
+            state(context).edit().putLong("scheduled_$id", dueAt).apply()
+        } catch (_: SecurityException) {
+            // Permission may have been revoked between the permission check and setExact.
+            runCatching {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
+                state(context).edit().putLong("scheduled_$id", dueAt).apply()
+            }
         }
     }
 }
@@ -1722,14 +1770,13 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         if (id <= 0L) return
 
         val occurrenceAt = intent.getLongExtra("occurrence_due_at", 0L)
-        if (occurrenceAt > 0L) ReminderScheduler.markDelivered(context, id, occurrenceAt)
-
         val role = context.getSharedPreferences("family_profile", Context.MODE_PRIVATE)
             .getString("role", null)
         if (role != "CHILD") return
 
         val repository = ReminderRepository(context)
         var reminder = repository.getAll().firstOrNull { it.id == id } ?: return
+        if (occurrenceAt > 0L) ReminderScheduler.markDelivered(context, id, occurrenceAt)
         if (reminder.repeatDays > 0) {
             val occurrenceAt = intent.getLongExtra("occurrence_due_at", reminder.dueAt)
             val nextAt = ReminderScheduler.scheduleNext(
@@ -1854,6 +1901,6 @@ class BootReceiver : BroadcastReceiver() {
         ReminderRepository(context)
             .getAll()
             .filter { it.status == "Ожидает" || (it.repeatDays > 0 && it.nextDueAt != null) }
-            .forEach { reminder -> ReminderScheduler.schedule(context, reminder) }
+            .forEach { reminder -> ReminderScheduler.schedule(context, reminder, force = true) }
     }
 }
